@@ -61,7 +61,7 @@ STATUS_COLORS = {
 }
 
 # List columns
-COL_X, COL_PREVIEW, COL_NAME, COL_TYPE, COL_SIZE, COL_STATUS = range(6)
+COL_X, COL_PREVIEW, COL_NAME, COL_TYPE, COL_SIZE, COL_TO, COL_STATUS = range(7)
 LINES_ROLE = Qt.ItemDataRole.UserRole + 1     # status cell: list of (text, color kind) lines
 PROGRESS_ROLE = Qt.ItemDataRole.UserRole + 2  # status cell: 0..1 while sending, else None
 
@@ -523,7 +523,8 @@ class Item:
         self.status_kind = "muted"
         self.status_lines = None  # several (text, kind) lines, e.g. "Sent to:" / device names
         self.progress = None  # 0..1 while this item is being sent
-        self.sent_to = []  # devices this item has reached, in order
+        self.targets = []  # devices it was sent to (the To column); empty until it is sent
+        self.sent_to = []  # devices it has reached, in order
         self.failed = {}  # device -> reason, for devices it hasn't reached yet (what Retry resends)
         self.recycled = False
         self.animate = False
@@ -707,8 +708,8 @@ class FileList(QTreeWidget):
         self.app = app
         self.dragging = False
         self.hover = None
-        self.setColumnCount(6)
-        self.setHeaderLabels(["", "", "Name", "Type", "Size", "Status"])
+        self.setColumnCount(7)
+        self.setHeaderLabels(["", "", "Name", "Type", "Size", "To", "Status"])
         self.setRootIsDecorated(False)
         self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
         self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -726,7 +727,8 @@ class FileList(QTreeWidget):
         h.resizeSection(COL_X, 30)
         h.resizeSection(COL_TYPE, 64)
         h.resizeSection(COL_SIZE, 78)
-        h.resizeSection(COL_STATUS, 250)
+        h.resizeSection(COL_TO, 110)
+        h.resizeSection(COL_STATUS, 230)
         h.sectionResized.connect(lambda *a: self.relayout())
 
     def relayout(self):
@@ -805,7 +807,6 @@ class App:
         self.sending = False
         self.batch_ids = set()
         self.batch_failed = False
-        self.last_send_devices = set()  # devices the last Send went to; ticking one outside it re-enables Send
         self.cancel_event = threading.Event()
         self.proc = None  # the Tailscale process sending right now, so Cancel can stop it
         self.proc_lock = threading.Lock()
@@ -920,6 +921,7 @@ class App:
         for it in self.items:
             if it.row is not None:
                 it.row.setForeground(COL_X, color_for("muted"))
+                self.show_done_look(it)
         self.tree.viewport().update()  # the status cell picks its colors when it paints
 
     # ------------------------------------------------------------------ layout: main view
@@ -1280,7 +1282,8 @@ class App:
     # ------------------------------------------------------------------ adding items
 
     def known_sources(self):
-        return {it.source for it in self.items if it.source}
+        # A finished (greyed out) row doesn't count: adding the same file again makes a new row to send.
+        return {it.source for it in self.items if it.source and it.state != "done"}
 
     def add_paths(self, paths, dropped=False):
         added = dupes = 0
@@ -1500,16 +1503,41 @@ class App:
         item.row.setText(COL_STATUS, "\n".join(text for text, _ in lines))
         item.row.setToolTip(COL_STATUS, "\n".join(text for text, _ in lines))
         if relayout:
+            self.show_to(item)
+            self.show_done_look(item)
             self.tree.relayout()
 
+    def show_to(self, item):
+        """To column: the devices it was sent to, or (not sent yet) the devices ticked now."""
+        if item.row is None:
+            return
+        devices = item.targets if item.targets else (self.ticked_devices() if item.state in ("ready", "zipping") else [])
+        text = "\n".join(devices)
+        if item.row.text(COL_TO) != text:
+            item.row.setText(COL_TO, text)
+            item.row.setToolTip(COL_TO, text)
+            self.tree.relayout()
+
+    def show_done_look(self, item):
+        """A finished row (arrived everywhere it was sent) is greyed out; its status stays green."""
+        if item.row is None:
+            return
+        for col in (COL_NAME, COL_TYPE, COL_SIZE, COL_TO):
+            if item.state == "done":
+                item.row.setForeground(col, color_for("muted"))
+            else:
+                item.row.setData(col, Qt.ItemDataRole.ForegroundRole, None)
+
     def make_row(self, item):
-        row = QTreeWidgetItem(["✕", "", item.name, type_label(item.name), format_size(item.size), ""])
+        row = QTreeWidgetItem(["✕", "", item.name, type_label(item.name), format_size(item.size), "", ""])
         row.setData(COL_X, Qt.ItemDataRole.UserRole, item.id)
         row.setTextAlignment(COL_X, Qt.AlignmentFlag.AlignCenter)
         row.setForeground(COL_X, color_for("muted"))
         row.setToolTip(COL_NAME, item.name)
         item.row = row
         self.show_status(item, relayout=False)
+        self.show_to(item)
+        self.show_done_look(item)
         if self.settings["previews"] and item.is_image:
             icon = self.thumbnail(item)
             if icon is not None:
@@ -1585,38 +1613,34 @@ class App:
 
     # ------------------------------------------------------------------ sending
 
-    def selection_changed(self):
-        """True if a ticked device was not part of the last Send."""
-        return bool(set(self.ticked_devices()) - self.last_send_devices)
-
     def send_batch(self):
-        """What Send would send now. New items only, unless a device outside the last Send is ticked:
-        then everything in the list (new, already sent and failed) goes to the ticked devices."""
-        if self.selection_changed():
-            return [it for it in self.items if it.state in ("ready", "done", "failed")]
+        """What Send sends: only files that have never been sent. Sent and failed files are never
+        touched by Send (failed ones are Retry's job)."""
         return [it for it in self.items if it.state == "ready"]
 
-    def retry_devices(self):
-        return sorted({d for it in self.items if it.state == "failed" for d in it.failed})
+    def retry_items(self):
+        return [it for it in self.items if it.state == "failed" and it.failed]
 
     def update_send_button(self):
         if not hasattr(self, "btn_send"):
             return
-        retry = self.retry_devices()
-        self.btn_retry.setVisible(bool(retry))
-        k = len(retry)
-        self.btn_retry.setText(f"Retry to {k} device" + ("" if k == 1 else "s"))
+        for it in self.items:  # not-yet-sent rows show the devices ticked right now
+            if not it.targets:
+                self.show_to(it)
+        retry = self.retry_items()
+        retry_devices = {d for it in retry for d in it.failed}
+        f, k = len(retry), len(retry_devices)
+        self.btn_retry.setText(f"Retry {f} file" + ("" if f == 1 else "s") + f" to {k} device" + ("" if k == 1 else "s"))
+        self.btn_retry.setVisible(bool(retry) and not self.sending)  # shows up once a send has finished
         if self.sending:
             self.btn_send.setText("Cancel")
             self.btn_send.setEnabled(not self.cancel_event.is_set())
-            self.btn_retry.setEnabled(False)
             self.btn_clear.setEnabled(True)
             return
         n = len(self.ticked_devices())
         self.btn_send.setText(f"Send to {n} device" + ("" if n == 1 else "s"))
         zipping = any(it.state == "zipping" for it in self.items)
         self.btn_send.setEnabled(n > 0 and bool(self.send_batch()) and not zipping)
-        self.btn_retry.setEnabled(True)
         self.btn_clear.setEnabled(bool(self.items))
         self.btn_select.setEnabled(any(d["online"] for d in self.devices))
         self.btn_deselect.setEnabled(bool(self.device_checks))
@@ -1634,14 +1658,15 @@ class App:
         batch = self.send_batch()
         if not devices or not batch or any(it.state == "zipping" for it in self.items):
             return
-        self.last_send_devices = set(devices)
+        for it in batch:
+            it.targets = list(devices)  # fixed from now on: the To column
         self.run_batch([(it, devices) for it in batch])
 
     def retry_failed(self):
         """Resend each failed item only to the devices it failed on, whatever is ticked now."""
         if self.sending or not self.main_showing():
             return
-        pairs = [(it, list(it.failed)) for it in self.items if it.state == "failed" and it.failed]
+        pairs = [(it, list(it.failed)) for it in self.retry_items()]
         if pairs:
             self.run_batch(pairs)
 
@@ -1755,6 +1780,7 @@ class App:
             self.set_status(item, "\n".join(t for t, _ in lines), "red" if item.failed else "green", lines=lines)
         else:
             item.state = "ready"
+            item.targets = []  # never sent after all (cancelled): To follows the ticked devices again
             self.set_status(item, "Ready", "muted")
 
     def handle_result(self, item_id, devices, results):
