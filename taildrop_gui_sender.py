@@ -1083,10 +1083,8 @@ class App:
 
         layout = QVBoxLayout(self.win)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.stack = QStackedWidget()
-        layout.addWidget(self.stack)
-        self.build_main()
-        self.stack.addWidget(self.main)
+        self.build_main()  # makes self.stack: the main pane, which switches between Send, Settings and History
+        layout.addWidget(self.main)
 
         def shortcut(keys, handler):
             # Text boxes keep their own Ctrl+V: Qt lets the focused text box claim it first.
@@ -1210,12 +1208,14 @@ class App:
         divider.setFrameShadow(QFrame.Shadow.Sunken)
         panes.addWidget(divider)
 
-        # ---- main pane: everything else
-        right = QWidget()
+        # ---- main pane: the Send page, or Settings / History in its place (the device pane stays)
+        self.stack = QStackedWidget()
+        panes.addWidget(self.stack, 1)
+        right = self.page_send = QWidget()
+        self.stack.addWidget(right)
         v = QVBoxLayout(right)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
-        panes.addWidget(right, 1)
 
         # Hint line with bold keywords, and the Upload and Enter text buttons on its right.
         hint_row = QHBoxLayout()
@@ -1303,14 +1303,14 @@ class App:
             self.tree.header().resizeSection(COL_PREVIEW, px + 8)
 
     def main_showing(self):
-        return self.stack.currentWidget() is self.main
+        return self.stack.currentWidget() is self.page_send
 
     # ------------------------------------------------------------------ layout: settings view
 
     def build_settings(self):
         page = self.settings_view = QWidget()
         outer = QVBoxLayout(page)
-        outer.setContentsMargins(14, 12, 14, 12)
+        outer.setContentsMargins(0, 0, 0, 0)  # inside the main pane, which has the margins
         title = QLabel("Settings")
         title.setFont(self.title_font)
         outer.addWidget(title)
@@ -1450,7 +1450,7 @@ class App:
     def build_history(self):
         page = self.history_view = QWidget()
         outer = QVBoxLayout(page)
-        outer.setContentsMargins(14, 12, 14, 12)
+        outer.setContentsMargins(0, 0, 0, 0)  # inside the main pane, which has the margins
         title = QLabel("History")
         title.setFont(self.title_font)
         outer.addWidget(title)
@@ -1584,7 +1584,7 @@ class App:
         self.add_history("received", entry)
 
     def show_main(self):
-        self.stack.setCurrentWidget(self.main)
+        self.stack.setCurrentWidget(self.page_send)
 
     def show_settings(self):
         if self.settings_view is None:
