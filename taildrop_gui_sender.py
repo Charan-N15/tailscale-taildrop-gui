@@ -270,6 +270,48 @@ def send_to_shortcut_path():
     return os.path.join(os.environ.get("APPDATA", ""), "Microsoft", "Windows", "SendTo", APP_NAME + ".lnk")
 
 
+class _GUID(ctypes.Structure):
+    _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16), ("Data3", ctypes.c_uint16),
+                ("Data4", ctypes.c_ubyte * 8)]
+
+    @classmethod
+    def parse(cls, text):
+        return cls.from_buffer_copy(uuid.UUID(text).bytes_le)
+
+
+def _com_method(obj, index, *argtypes, restype=ctypes.HRESULT):
+    """Method number `index` of a COM object's vtable. HRESULT failures raise OSError."""
+    vtable = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
+    return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtable[index])
+
+
+def create_shortcut(path, target, args, description):
+    """Write a .lnk file with the Windows Shell's own ShellLink object (what Explorer uses),
+    called directly through ctypes. No PowerShell, no extra process."""
+    ole32 = ctypes.OleDLL("ole32")
+    init = ctypes.windll.ole32.CoInitialize(None)  # 0 or 1: we must balance it; tkdnd may have done it already
+    try:
+        link = ctypes.c_void_p()
+        ole32.CoCreateInstance(ctypes.byref(_GUID.parse("00021401-0000-0000-C000-000000000046")), None, 1,
+                               ctypes.byref(_GUID.parse("000214F9-0000-0000-C000-000000000046")), ctypes.byref(link))
+        try:
+            _com_method(link, 20, ctypes.c_wchar_p)(link, target)       # IShellLinkW::SetPath
+            _com_method(link, 11, ctypes.c_wchar_p)(link, args)         # IShellLinkW::SetArguments
+            _com_method(link, 7, ctypes.c_wchar_p)(link, description)   # IShellLinkW::SetDescription
+            persist = ctypes.c_void_p()
+            _com_method(link, 0, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p))(
+                link, ctypes.byref(_GUID.parse("0000010B-0000-0000-C000-000000000046")), ctypes.byref(persist))
+            try:
+                _com_method(persist, 6, ctypes.c_wchar_p, ctypes.c_int)(persist, path, 1)  # IPersistFile::Save
+            finally:
+                _com_method(persist, 2, restype=ctypes.c_ulong)(persist)  # Release
+        finally:
+            _com_method(link, 2, restype=ctypes.c_ulong)(link)  # Release
+    finally:
+        if init in (0, 1):
+            ctypes.windll.ole32.CoUninitialize()
+
+
 def set_send_to_menu(enabled):
     path = send_to_shortcut_path()
     if not enabled:
@@ -278,21 +320,8 @@ def set_send_to_menu(enabled):
         return
     program, args = launch_command()
     os.makedirs(os.path.dirname(path), exist_ok=True)
-
-    def q(s):
-        return "'" + s.replace("'", "''") + "'"
-
-    script = (
-        f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut({q(path)});"
-        f"$s.TargetPath={q(program)};$s.Arguments={q(args)};"
-        f"$s.Description={q('Send with ' + APP_NAME)};$s.Save()"
-    )
-    r = subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        creationflags=CREATE_NO_WINDOW, timeout=30,
-    )
-    if r.returncode != 0 or not os.path.exists(path):
+    create_shortcut(path, program, args, "Send with " + APP_NAME)
+    if not os.path.exists(path):
         raise OSError("The shortcut could not be created.")
 
 
