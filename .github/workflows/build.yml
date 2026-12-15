@@ -20,7 +20,7 @@ jobs:
           - name: windows
             os: windows-latest
           - name: macos
-            os: macos-14
+            os: macos-latest
           # Linux: built on the oldest Ubuntu that PySide6 supports, so it runs on as many systems as possible.
           - name: linux-x64
             os: ubuntu-22.04
