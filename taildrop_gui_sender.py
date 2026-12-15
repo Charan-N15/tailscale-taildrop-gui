@@ -523,6 +523,9 @@ class Item:
         self.status_kind = "muted"
         self.status_lines = None  # several (text, kind) lines, e.g. "Sent to:" / device names
         self.progress = None  # 0..1 while this item is being sent
+        self.sent_to = []  # devices this item has reached, in order
+        self.failed = {}  # device -> reason, for devices it hasn't reached yet (what Retry resends)
+        self.recycled = False
         self.animate = False
         self.row = None  # QTreeWidgetItem
 
@@ -801,6 +804,8 @@ class App:
         self.selected = set(self.settings["selected_devices"])
         self.sending = False
         self.batch_ids = set()
+        self.batch_failed = False
+        self.last_send_devices = set()  # devices the last Send went to; ticking one outside it re-enables Send
         self.cancel_event = threading.Event()
         self.proc = None  # the Tailscale process sending right now, so Cancel can stop it
         self.proc_lock = threading.Lock()
@@ -1003,6 +1008,10 @@ class App:
         settings.clicked.connect(self.show_settings)
         bar.addWidget(settings)
         bar.addStretch(1)
+        self.btn_retry = QPushButton("Retry")  # shown only while something has failed
+        self.btn_retry.clicked.connect(self.retry_failed)
+        self.btn_retry.hide()
+        bar.addWidget(self.btn_retry)
         self.btn_clear = QPushButton("Clear")
         self.btn_clear.clicked.connect(self.clear_list)
         bar.addWidget(self.btn_clear)
@@ -1576,22 +1585,38 @@ class App:
 
     # ------------------------------------------------------------------ sending
 
-    def sendable_items(self):
-        # Items already sent (Done) are never sent again; Send stays greyed out until something new is added.
-        return [it for it in self.items if it.state in ("ready", "failed")]
+    def selection_changed(self):
+        """True if a ticked device was not part of the last Send."""
+        return bool(set(self.ticked_devices()) - self.last_send_devices)
+
+    def send_batch(self):
+        """What Send would send now. New items only, unless a device outside the last Send is ticked:
+        then everything in the list (new, already sent and failed) goes to the ticked devices."""
+        if self.selection_changed():
+            return [it for it in self.items if it.state in ("ready", "done", "failed")]
+        return [it for it in self.items if it.state == "ready"]
+
+    def retry_devices(self):
+        return sorted({d for it in self.items if it.state == "failed" for d in it.failed})
 
     def update_send_button(self):
         if not hasattr(self, "btn_send"):
             return
+        retry = self.retry_devices()
+        self.btn_retry.setVisible(bool(retry))
+        k = len(retry)
+        self.btn_retry.setText(f"Retry to {k} device" + ("" if k == 1 else "s"))
         if self.sending:
             self.btn_send.setText("Cancel")
             self.btn_send.setEnabled(not self.cancel_event.is_set())
+            self.btn_retry.setEnabled(False)
             self.btn_clear.setEnabled(True)
             return
         n = len(self.ticked_devices())
         self.btn_send.setText(f"Send to {n} device" + ("" if n == 1 else "s"))
         zipping = any(it.state == "zipping" for it in self.items)
-        self.btn_send.setEnabled(n > 0 and bool(self.sendable_items()) and not zipping)
+        self.btn_send.setEnabled(n > 0 and bool(self.send_batch()) and not zipping)
+        self.btn_retry.setEnabled(True)
         self.btn_clear.setEnabled(bool(self.items))
         self.btn_select.setEnabled(any(d["online"] for d in self.devices))
         self.btn_deselect.setEnabled(bool(self.device_checks))
@@ -1606,21 +1631,34 @@ class App:
         if self.sending or not self.main_showing():
             return
         devices = self.ticked_devices()
-        batch = self.sendable_items()
+        batch = self.send_batch()
         if not devices or not batch or any(it.state == "zipping" for it in self.items):
             return
+        self.last_send_devices = set(devices)
+        self.run_batch([(it, devices) for it in batch])
+
+    def retry_failed(self):
+        """Resend each failed item only to the devices it failed on, whatever is ticked now."""
+        if self.sending or not self.main_showing():
+            return
+        pairs = [(it, list(it.failed)) for it in self.items if it.state == "failed" and it.failed]
+        if pairs:
+            self.run_batch(pairs)
+
+    def run_batch(self, pairs):
+        """pairs: (item, [devices]) to send."""
         self.sending = True
+        self.batch_failed = False
         self.cancel_event.clear()
-        self.batch_ids = {it.id for it in batch}
-        for it in batch:
+        self.batch_ids = {it.id for it, _ in pairs}
+        for it, _ in pairs:
             it.state = "queued"
             it.progress = None
             self.set_status(it, "Waiting", "muted")
         self.set_notice("")
         self.update_send_button()
-        recycle = self.settings["move_dropped"]
-        jobs = [(it.id, it.path, it.origin if recycle else None) for it in batch]
-        threading.Thread(target=self.send_worker, args=(jobs, devices), daemon=True).start()
+        jobs = [(it.id, it.path, devs) for it, devs in pairs]
+        threading.Thread(target=self.send_worker, args=(jobs,), daemon=True).start()
 
     def cancel_send(self):
         """Stop the send: kill the Tailscale process sending right now and skip everything after it."""
@@ -1648,14 +1686,16 @@ class App:
                 except OSError:
                     pass
 
-    def send_worker(self, jobs, devices):
+    def send_worker(self, jobs):
+        """jobs: (item id, path, [devices]). Each item can go to its own devices (Retry)."""
         fresh, _ = load_devices(self.tailscale)
         online = {d["name"]: d["online"] for d in (fresh or [])}
-        n = len(devices)
+        all_devices = {d for _, _, devs in jobs for d in devs}
         cancelled = self.cancel_event.is_set
-        for item_id, path, origin in jobs:
+        for item_id, path, devices in jobs:
             if cancelled():
                 break
+            n = len(devices)
             results = {}
             for i, dev in enumerate(devices):
                 if cancelled():
@@ -1677,13 +1717,9 @@ class App:
                 if results[dev] and results[dev][1] == "not online":
                     online[dev] = False  # skip it for the rest of this batch
             if cancelled():
-                break  # this item goes back to Ready; nothing is recycled
-            if origin and not any(results.values()):
-                # Sent to every ticked device: the dropped original goes to the Recycle Bin.
-                # If any device failed it stays, so nothing is lost.
-                move_to_recycle_bin(origin)
+                break  # this item goes back to how it was before; nothing is recycled
             self.bridge.result.emit(item_id, devices, results)
-        self.bridge.send_done.emit(len(jobs), n, cancelled())
+        self.bridge.send_done.emit(len(jobs), len(all_devices), cancelled())
 
     def on_sending(self, item_id, device):
         item = next((it for it in self.items if it.id == item_id), None)
@@ -1699,44 +1735,64 @@ class App:
             item.progress = fraction
             item.row.setData(COL_STATUS, PROGRESS_ROLE, fraction)
 
-    def result_lines(self, devices, results):
+    def result_lines(self, item):
         """Sent to: / device names (green), then Failed: / device: reason (red). Empty sections are left out."""
-        sent = [d for d in devices if not results.get(d)]
-        failed = [(d, results[d][1]) for d in devices if results.get(d)]
         lines = []
-        if sent:
+        if item.sent_to:
             lines.append(("Sent to:", "green"))
-            lines += [(d, "green") for d in sent]
-        if failed:
+            lines += [(d, "green") for d in item.sent_to]
+        if item.failed:
             lines.append(("Failed:", "red"))
-            lines += [(f"{d}: {msg}", "red") for d, msg in failed]
+            lines += [(f"{d}: {msg}", "red") for d, msg in item.failed.items()]
         return lines
+
+    def refresh_item_status(self, item):
+        """Show everything this item has been through: where it arrived and where it failed."""
+        item.progress = None
+        if item.sent_to or item.failed:
+            item.state = "failed" if item.failed else "done"
+            lines = self.result_lines(item)
+            self.set_status(item, "\n".join(t for t, _ in lines), "red" if item.failed else "green", lines=lines)
+        else:
+            item.state = "ready"
+            self.set_status(item, "Ready", "muted")
 
     def handle_result(self, item_id, devices, results):
         self.batch_ids.discard(item_id)
         item = next((it for it in self.items if it.id == item_id), None)
         if not item:
             return
-        item.progress = None
-        failed = any(results.get(d) for d in devices)
-        item.state = "failed" if failed else "done"
-        if not failed and self.settings["clear_after_send"]:
-            self.remove_item(item, quiet=True)
-            return
-        lines = self.result_lines(devices, results)
-        self.set_status(item, "\n".join(t for t, _ in lines), "red" if failed else "green", lines=lines)
+        for dev in devices:
+            if dev not in results:
+                continue
+            if results[dev] is None:
+                if dev not in item.sent_to:
+                    item.sent_to.append(dev)
+                item.failed.pop(dev, None)
+            else:
+                self.batch_failed = True
+                if dev not in item.sent_to:  # it already arrived there earlier
+                    item.failed[dev] = results[dev][1]
+        if not item.failed:
+            if self.settings["move_dropped"] and item.origin and not item.recycled:
+                # Everywhere it was sent, it arrived: the dropped original goes to the Recycle Bin.
+                # While any device is still failing it stays, so nothing is lost.
+                item.recycled = True
+                threading.Thread(target=move_to_recycle_bin, args=(item.origin,), daemon=True).start()
+            if self.settings["clear_after_send"]:
+                self.remove_item(item, quiet=True)
+                return
+        self.refresh_item_status(item)
 
     def handle_send_done(self, n_items, n_devices, cancelled):
         self.sending = False
         for it in self.items:
-            if it.id in self.batch_ids:  # not finished: cancelled before or while it was sent
-                it.state = "ready"
-                it.progress = None
-                self.set_status(it, "Ready", "muted")
+            if it.id in self.batch_ids:  # not finished (cancelled): back to how it was before this send
+                self.refresh_item_status(it)
         self.batch_ids = set()
         if cancelled:
             self.set_notice("")
-        elif any(it.state == "failed" for it in self.items):
+        elif self.batch_failed:
             self.set_notice("Some items failed. Press send to try again", "red")
         else:
             items = f"{n_items} item" + ("" if n_items == 1 else "s")
