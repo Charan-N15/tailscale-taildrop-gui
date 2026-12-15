@@ -22,17 +22,17 @@ A small desktop app for sending files, images, text, and folders to your own Tai
 Download the latest zip from [Releases](../../releases) and unzip it to run `Taildrop GUI Sender.exe`.
 
 ## How to Use
-1. Tick devices you want to send to
+1. Check devices you want to send to
 2. Add files however you want to
 3. Press **Send to X devices**.
 
-Once finished, the **To** column will indicate whether the transfer to each device succeeded or failed (only if `Clear the list after sending` is disabled in settings)
+Once finished, the **To** column will indicate whether the transfer to each device succeeded or failed (**only if `Clear the list after sending` is disabled in settings**)
 If something fails, press the **Retry** button that will pop up to resend only the failed files to only the failed devices. 
 
 
-Press the **History** button to view your history
+The **History** button allows you to:
 - View the files you have sent using the **Sent** button.
-- You can also view the files you have received ONLY while the app is running with the **Received** button.
+- View the files you have received ONLY while the app is running with the **Received** button.
 
 ## Settings
 
