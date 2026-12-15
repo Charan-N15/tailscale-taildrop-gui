@@ -2,7 +2,10 @@
 
 A small desktop app for sending files, images, text, and folders to your own Tailscale devices with Taildrop.
 
-
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
+  <img src="docs/screenshot-light.png" alt="Taildrop GUI Sender sending files to two devices">
+</picture>
 
 ## Features
 - Automatic discovery of your Tailnet
@@ -11,7 +14,7 @@ A small desktop app for sending files, images, text, and folders to your own Tai
 - Easy to use interface
 
 ## Requirements
-- Widows 10 or 11 (64 bit). macOS and Linux support to be added later
+- Windows 10 or 11 (64 bit). macOS and Linux support to be added later
 - Tailscale installed and logged in
 - Taildrop turned on for your tailnet
 
@@ -26,8 +29,8 @@ Download the latest zip from [Releases](../../releases) and unzip it to run `Tai
 Once finished, the **To** column will indicate whether the transfer to each device succeeded or failed (only if `Clear the list after sending` is disabled in settings)
 If something fails, press the **Retry** button that will pop up to resend only the failed files to only the failed devices. 
 
-View the files you have sent using the **Send** button.
-You can also view the files you have received ONLY while the app is running with the **Receive** button.
+View the files you have sent using the **Sent** button.
+You can also view the files you have received ONLY while the app is running with the **Received** button.
 
 ## Settings
 
@@ -40,9 +43,9 @@ You can also view the files you have received ONLY while the app is running with
 
 
 ## Build from source
-Needs Python 3.1.15. From the project folder, run
+Needs Python 3.15. From the project folder, run
 ```powershell
-.\build.ps1`
+.\build.ps1
 ```
 
 ## License
