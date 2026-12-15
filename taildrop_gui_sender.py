@@ -20,7 +20,7 @@ from PySide6.QtGui import (QColor, QFont, QFontMetrics, QGuiApplication, QIcon, 
                            QPainter, QPalette, QPen, QPixmap, QPolygonF, QShortcut)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
-                               QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QStackedWidget,
+                               QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QStackedWidget, QStyle,
                                QStyledItemDelegate, QStyleOptionViewItem, QSystemTrayIcon, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
@@ -42,7 +42,7 @@ DEFAULT_TEXT_NAME = "Pasted text {date} {time}"
 DEFAULT_SETTINGS = {
     "previews": True,
     "preview_size": "small",
-    "clear_after_send": True,
+    "clear_after_send": False,
     "zip_folders": True,
     "image_name": DEFAULT_IMAGE_NAME,
     "text_name": DEFAULT_TEXT_NAME,
@@ -62,6 +62,8 @@ STATUS_COLORS = {
 
 # List columns
 COL_X, COL_PREVIEW, COL_NAME, COL_TYPE, COL_SIZE, COL_STATUS = range(6)
+LINES_ROLE = Qt.ItemDataRole.UserRole + 1     # status cell: list of (text, color kind) lines
+PROGRESS_ROLE = Qt.ItemDataRole.UserRole + 2  # status cell: 0..1 while sending, else None
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -126,6 +128,72 @@ def run_tailscale(exe, args, timeout=None):
     )
 
 
+def popen_tailscale(exe, args):
+    """Start the Tailscale CLI with pipes on all three streams, without a console window."""
+    return subprocess.Popen([exe] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW)
+
+
+def send_file(exe, path, device, on_progress, on_start):
+    """Send one file to one device. Returns None on success, else (kind, message) like send_error().
+
+    The file is fed to `tailscale file cp --name <name> - <device>:` through stdin: Tailscale prints no
+    progress into a pipe, but the bytes we have handed over are the progress. on_start(process) lets the
+    caller kill the process to cancel."""
+    try:
+        size = os.path.getsize(path)
+        f = open(path, "rb")
+    except FileNotFoundError:
+        return ("other", "File is missing")
+    except OSError:
+        return ("other", "File could not be read")
+    with f:
+        try:
+            p = popen_tailscale(exe, ["file", "cp", "--name", os.path.basename(path), "-", device + ":"])
+        except OSError:
+            return ("other", "Tailscale could not be started")
+        on_start(p)
+        output = {}
+
+        def drain(name, stream):
+            output[name] = stream.read()
+
+        readers = [threading.Thread(target=drain, args=(n, s), daemon=True)
+                   for n, s in (("out", p.stdout), ("err", p.stderr))]
+        for r in readers:
+            r.start()
+        sent = 0
+        read_failed = False
+        try:
+            while True:
+                try:
+                    chunk = f.read(256 * 1024)
+                except OSError:
+                    read_failed = True
+                    break
+                if not chunk:
+                    break
+                p.stdin.write(chunk)
+                sent += len(chunk)
+                on_progress(sent / size if size else 1.0)
+        except OSError:
+            pass  # Tailscale stopped reading (it failed, or the send was cancelled); its output says why
+        if read_failed:
+            p.kill()  # never let a cut-off file arrive as if it were complete
+        try:
+            p.stdin.close()
+        except OSError:
+            pass
+        p.wait()
+        for r in readers:
+            r.join()
+    if read_failed:
+        return ("other", "File could not be read")
+    if p.returncode == 0:
+        return None
+    return send_error(decode(output.get("err")) + "\n" + decode(output.get("out")))
+
+
 def describe_tailscale_problem(exe):
     try:
         r = run_tailscale(exe, ["status", "--json"], timeout=8)
@@ -133,19 +201,19 @@ def describe_tailscale_problem(exe):
     except (OSError, ValueError, subprocess.TimeoutExpired):
         state = ""
     if state == "Stopped":
-        return "Tailscale is turned off. Turn it on and this list will update."
+        return "Tailscale is turned off"
     if state in ("NeedsLogin", "NoState"):
-        return "Tailscale is not logged in. Log in and this list will update."
+        return "Tailscale is not logged in"
     if state == "NeedsMachineAuth":
-        return "This PC is waiting for approval on your tailnet."
-    return "Tailscale is not running. Start Tailscale and this list will update."
+        return "This device is waiting for approval on your tailnet"
+    return "Tailscale is not running"
 
 
 def load_devices(exe):
     """Return (devices, error). Uses `tailscale file cp --targets`, which only lists
     devices that can receive Taildrop files and never includes this PC."""
     if not exe:
-        return None, "Tailscale is not installed. Install it from tailscale.com and restart this app."
+        return None, "Tailscale is not installed"
     try:
         r = run_tailscale(exe, ["file", "cp", "--targets"], timeout=10)
     except subprocess.TimeoutExpired:
@@ -453,6 +521,8 @@ class Item:
         self.state = "ready"  # ready, zipping, broken, queued, sending, done, failed
         self.status = "Ready"
         self.status_kind = "muted"
+        self.status_lines = None  # several (text, kind) lines, e.g. "Sent to:" / device names
+        self.progress = None  # 0..1 while this item is being sent
         self.animate = False
         self.row = None  # QTreeWidgetItem
 
@@ -468,8 +538,9 @@ class Bridge(QObject):
     """Worker threads talk to the window only through these signals (Qt delivers them on the UI thread)."""
     devices = Signal(object, object)
     sending = Signal(int, str)
+    progress = Signal(int, float)
     result = Signal(int, object, object)
-    send_done = Signal(int, int)
+    send_done = Signal(int, int, bool)
     zipped = Signal(int, object, object, object)
     opened = Signal(object)
 
@@ -573,19 +644,56 @@ class DeviceGrid(QWidget):
             self.grid.setColumnStretch(c, 1 if c == cols else 0)
 
 
-class WrapDelegate(QStyledItemDelegate):
-    """Wraps long status text onto more lines instead of cutting it off."""
+class StatusDelegate(QStyledItemDelegate):
+    """Draws the Status cell: a green progress bar across the whole cell while sending, with the status
+    text on top. The text can be several lines, each with its own color, and long lines wrap."""
 
-    def initStyleOption(self, option, index):
-        super().initStyleOption(option, index)
-        option.features |= QStyleOptionViewItem.ViewItemFeature.WrapText
+    PAD = 4
+    WRAP = Qt.TextFlag.TextWordWrap.value | Qt.AlignmentFlag.AlignLeft.value
+
+    def lines(self, index):
+        return index.data(LINES_ROLE) or [(index.data() or "", "muted")]
+
+    def text_width(self, index):
+        return max(20, self.parent().header().sectionSize(index.column()) - 2 * self.PAD)
+
+    def blocks(self, font, index):
+        fm = QFontMetrics(font)
+        width = self.text_width(index)
+        return [(text, kind, fm.boundingRect(QRect(0, 0, width, 100000), self.WRAP, text).height())
+                for text, kind in self.lines(index)]
 
     def sizeHint(self, option, index):
         base = super().sizeHint(option, index)
-        width = self.parent().header().sectionSize(index.column()) - 10
-        rect = QFontMetrics(option.font).boundingRect(QRect(0, 0, max(20, width), 100000),
-                                                      Qt.TextFlag.TextWordWrap, index.data() or "")
-        return QSize(base.width(), max(base.height(), rect.height() + 10))
+        return QSize(base.width(), max(base.height(), sum(b[2] for b in self.blocks(option.font, index)) + 10))
+
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        opt.text = ""
+        style = opt.widget.style() if opt.widget else QApplication.style()
+        style.drawControl(QStyle.ControlElement.CE_ItemViewItem, opt, painter, opt.widget)  # row background
+        painter.save()
+        rect = option.rect
+        progress = index.data(PROGRESS_ROLE)
+        if progress is not None:
+            bar = rect.adjusted(2, 3, -2, -3)
+            green = color_for("green")
+            track = QColor(green)
+            track.setAlpha(40)
+            painter.fillRect(bar, track)
+            fill = QColor(green)
+            fill.setAlpha(110)
+            done = int(bar.width() * max(0.0, min(1.0, progress)))
+            painter.fillRect(QRect(bar.left(), bar.top(), done, bar.height()), fill)
+        blocks = self.blocks(option.font, index)
+        y = rect.top() + (rect.height() - sum(b[2] for b in blocks)) // 2
+        painter.setFont(option.font)
+        for text, kind, height in blocks:
+            painter.setPen(color_for(kind))
+            painter.drawText(QRect(rect.left() + self.PAD, y, self.text_width(index), height), self.WRAP, text)
+            y += height
+        painter.restore()
 
 
 class FileList(QTreeWidget):
@@ -605,7 +713,7 @@ class FileList(QTreeWidget):
         self.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.setUniformRowHeights(False)
         self.setMouseTracking(True)
-        self.setItemDelegateForColumn(COL_STATUS, WrapDelegate(self))
+        self.setItemDelegateForColumn(COL_STATUS, StatusDelegate(self))
         h = self.header()
         h.setStretchLastSection(False)
         h.setSectionsMovable(False)
@@ -693,6 +801,9 @@ class App:
         self.selected = set(self.settings["selected_devices"])
         self.sending = False
         self.batch_ids = set()
+        self.cancel_event = threading.Event()
+        self.proc = None  # the Tailscale process sending right now, so Cancel can stop it
+        self.proc_lock = threading.Lock()
         self.refreshing = False
         self.last_refresh = 0.0
         self.tick = 0
@@ -710,6 +821,7 @@ class App:
         self.bridge = Bridge()
         self.bridge.devices.connect(self.apply_devices)
         self.bridge.sending.connect(self.on_sending)
+        self.bridge.progress.connect(self.on_progress)
         self.bridge.result.connect(self.handle_result)
         self.bridge.send_done.connect(self.handle_send_done)
         self.bridge.zipped.connect(self.handle_zipped)
@@ -803,8 +915,7 @@ class App:
         for it in self.items:
             if it.row is not None:
                 it.row.setForeground(COL_X, color_for("muted"))
-                it.row.setForeground(COL_STATUS, color_for(it.status_kind))
-        self.tree.viewport().update()
+        self.tree.viewport().update()  # the status cell picks its colors when it paints
 
     # ------------------------------------------------------------------ layout: main view
 
@@ -834,13 +945,25 @@ class App:
         v.addSpacing(6)
         v.addWidget(self.dev_grid)
 
-        # Hint line with bold keywords.
+        # Hint line with bold keywords, and the Upload and Enter text buttons on its right.
+        hint_row = QHBoxLayout()
+        hint_row.setSpacing(6)
         hint = QLabel("<b>Ctrl+V</b>, <b>Upload</b>, <b>Drag and drop</b>, or <b>Directly enter</b>"
                       " your images, text, files, folders, and more!")
         hint.setTextFormat(Qt.TextFormat.RichText)
         hint.setWordWrap(True)
+        hint_row.addWidget(hint, 1)
+        self.btn_upload = QPushButton("Upload")
+        self.upload_menu = QMenu(self.btn_upload)
+        self.upload_menu.addAction("Files...", self.upload_files)
+        self.upload_menu.addAction("Folder...", self.upload_folder)
+        self.btn_upload.setMenu(self.upload_menu)
+        hint_row.addWidget(self.btn_upload, 0, Qt.AlignmentFlag.AlignVCenter)
+        enter = QPushButton("Enter text")
+        enter.clicked.connect(self.show_text_box)
+        hint_row.addWidget(enter, 0, Qt.AlignmentFlag.AlignVCenter)
         v.addSpacing(12)
-        v.addWidget(hint)
+        v.addLayout(hint_row)
         v.addSpacing(6)
 
         # The list, which is also where drops are shown.
@@ -852,7 +975,7 @@ class App:
         self.text_frame = QWidget()
         tg = QGridLayout(self.text_frame)
         tg.setContentsMargins(0, 8, 0, 0)
-        tg.addWidget(QLabel("Text to send (arrives as a .txt file)"), 0, 0)
+        tg.addWidget(QLabel("Text to send"), 0, 0)
         self.text_box = QPlainTextEdit()
         self.text_box.setFixedHeight(self.text_box.fontMetrics().lineSpacing() * 5 + 12)
         tg.addWidget(self.text_box, 1, 0)
@@ -880,21 +1003,12 @@ class App:
         settings.clicked.connect(self.show_settings)
         bar.addWidget(settings)
         bar.addStretch(1)
-        self.btn_upload = QPushButton("Upload")
-        self.upload_menu = QMenu(self.btn_upload)
-        self.upload_menu.addAction("Files...", self.upload_files)
-        self.upload_menu.addAction("Folder...", self.upload_folder)
-        self.btn_upload.setMenu(self.upload_menu)
-        bar.addWidget(self.btn_upload)
-        enter = QPushButton("Enter text")
-        enter.clicked.connect(self.show_text_box)
-        bar.addWidget(enter)
         self.btn_clear = QPushButton("Clear")
         self.btn_clear.clicked.connect(self.clear_list)
         bar.addWidget(self.btn_clear)
-        self.btn_send = QPushButton("Send")
+        self.btn_send = QPushButton("Send")  # becomes "Cancel" while sending
         self.btn_send.setDefault(True)
-        self.btn_send.clicked.connect(self.start_send)
+        self.btn_send.clicked.connect(self.on_send_clicked)
         bar.addWidget(self.btn_send)
         v.addSpacing(8)
         v.addLayout(bar)
@@ -982,8 +1096,7 @@ class App:
         f.addSpacing(2)
         check("Clear the list after sending", self.settings["clear_after_send"],
               lambda on: self.set_setting("clear_after_send", on))
-        # PLACEHOLDER label: the owner writes the real text for this setting.
-        self.cb_move = check("[LABEL NEEDED: move dropped files to the Recycle Bin after sending]",
+        self.cb_move = check("Move drag and dropped files to recycle bin after sending",
                              self.settings["move_dropped"], lambda on: self.set_setting("move_dropped", on))
 
         section("Folders")
@@ -1114,13 +1227,12 @@ class App:
         self.device_key = key
         self.device_checks = {}
         if err or not self.devices:
-            self.dev_grid.show_message(
-                err or "No other devices on your tailnet can receive files. Taildrop may be turned off for your tailnet.")
+            self.dev_grid.show_message(err or "No eligible devices on tailnet")
             self.set_label_color(self.dev_msg, "red" if err else "muted")
         else:
             checks = []
             for d in self.devices:
-                cb = QCheckBox(d["name"] if d["online"] else f"{d['name']} (offline)")
+                cb = QCheckBox(d["name"])  # offline devices are just greyed out
                 cb.setChecked(d["online"] and d["name"] in self.selected)
                 cb.setEnabled(d["online"])
                 cb.clicked.connect(lambda on, n=d["name"]: self.on_device_toggled(n, on))
@@ -1172,7 +1284,7 @@ class App:
                 continue
             if os.path.isdir(p):
                 if not self.settings["zip_folders"]:
-                    self.set_notice('Folders can\'t be sent as they are. Turn on "Zip folders" in Settings to send them.', "red")
+                    self.set_notice('Turn on "zip folders" in settings to send folders', "red")
                     continue
                 self.add_folder(p, dropped)
             elif os.path.isfile(p):
@@ -1189,7 +1301,7 @@ class App:
             known.add(key)
             added += 1
         if dupes and not added:
-            self.set_notice("That is already in the list.")
+            self.set_notice("Already in the list")
         return added
 
     def add_folder(self, folder, dropped=False):
@@ -1258,7 +1370,7 @@ class App:
         if files:
             if not self.add_paths(files):
                 if not self.notice.text():
-                    self.set_notice("Nothing new to add from the clipboard.")
+                    self.set_notice("Nothing new to add from clipboard")
             else:
                 self.set_notice("")
             return
@@ -1364,23 +1476,36 @@ class App:
 
     # ------------------------------------------------------------------ rows
 
-    def status_display(self, item):
-        return item.status + ("." * (self.tick + 1) if item.animate else "")
+    def status_lines(self, item):
+        """The status cell's lines; the animated "..." goes on a single-line status."""
+        if item.status_lines:
+            return item.status_lines
+        return [(item.status + ("." * (self.tick + 1) if item.animate else ""), item.status_kind)]
+
+    def show_status(self, item, relayout=True):
+        if item.row is None:
+            return
+        lines = self.status_lines(item)
+        item.row.setData(COL_STATUS, LINES_ROLE, lines)
+        item.row.setData(COL_STATUS, PROGRESS_ROLE, item.progress)
+        item.row.setText(COL_STATUS, "\n".join(text for text, _ in lines))
+        item.row.setToolTip(COL_STATUS, "\n".join(text for text, _ in lines))
+        if relayout:
+            self.tree.relayout()
 
     def make_row(self, item):
-        row = QTreeWidgetItem(["✕", "", item.name, type_label(item.name), format_size(item.size),
-                               self.status_display(item)])
+        row = QTreeWidgetItem(["✕", "", item.name, type_label(item.name), format_size(item.size), ""])
         row.setData(COL_X, Qt.ItemDataRole.UserRole, item.id)
         row.setTextAlignment(COL_X, Qt.AlignmentFlag.AlignCenter)
         row.setForeground(COL_X, color_for("muted"))
         row.setToolTip(COL_NAME, item.name)
-        row.setForeground(COL_STATUS, color_for(item.status_kind))
+        item.row = row
+        self.show_status(item, relayout=False)
         if self.settings["previews"] and item.is_image:
             icon = self.thumbnail(item)
             if icon is not None:
                 row.setIcon(COL_PREVIEW, icon)
         self.tree.addTopLevelItem(row)
-        item.row = row
 
     def rebuild_rows(self):
         self.tree.set_hover(None)
@@ -1409,17 +1534,13 @@ class App:
             self.thumbs[key] = icon
         return self.thumbs[key]
 
-    def set_status(self, item, text, kind="muted", animate=False):
-        changed = text != item.status
+    def set_status(self, item, text, kind="muted", animate=False, lines=None):
+        """One line of status text, or `lines`: several (text, kind) lines."""
         item.status = text
         item.status_kind = kind
+        item.status_lines = lines
         item.animate = animate
-        if item.row is not None:
-            item.row.setText(COL_STATUS, self.status_display(item))
-            item.row.setForeground(COL_STATUS, color_for(kind))
-            item.row.setToolTip(COL_STATUS, text)
-            if changed:
-                self.tree.relayout()
+        self.show_status(item)
 
     def remove_item_by_id(self, item_id):
         item = next((it for it in self.items if it.id == item_id), None)
@@ -1429,7 +1550,7 @@ class App:
     def remove_item(self, item, quiet=False):
         if item.id in self.batch_ids:
             if not quiet:
-                self.set_notice("That item is being sent. Wait for the send to finish.")
+                self.set_notice("Item is being sent")
             return
         if item in self.items:
             self.items.remove(item)
@@ -1447,7 +1568,7 @@ class App:
     def clear_list(self):
         for it in list(self.items):
             self.remove_item(it, quiet=True)
-        self.set_notice("Items being sent stay until the send finishes." if self.items else "")
+        self.set_notice("Item is being sent" if self.items else "")
         self.tree.scrollToTop()
 
     def update_placeholder(self):
@@ -1463,8 +1584,8 @@ class App:
         if not hasattr(self, "btn_send"):
             return
         if self.sending:
-            self.btn_send.setText("Sending" + "." * (self.tick + 1))
-            self.btn_send.setEnabled(False)
+            self.btn_send.setText("Cancel")
+            self.btn_send.setEnabled(not self.cancel_event.is_set())
             self.btn_clear.setEnabled(True)
             return
         n = len(self.ticked_devices())
@@ -1475,6 +1596,12 @@ class App:
         self.btn_select.setEnabled(any(d["online"] for d in self.devices))
         self.btn_deselect.setEnabled(bool(self.device_checks))
 
+    def on_send_clicked(self):
+        if self.sending:
+            self.cancel_send()
+        else:
+            self.start_send()
+
     def start_send(self):
         if self.sending or not self.main_showing():
             return
@@ -1483,9 +1610,11 @@ class App:
         if not devices or not batch or any(it.state == "zipping" for it in self.items):
             return
         self.sending = True
+        self.cancel_event.clear()
         self.batch_ids = {it.id for it in batch}
         for it in batch:
             it.state = "queued"
+            it.progress = None
             self.set_status(it, "Waiting", "muted")
         self.set_notice("")
         self.update_send_button()
@@ -1493,69 +1622,122 @@ class App:
         jobs = [(it.id, it.path, it.origin if recycle else None) for it in batch]
         threading.Thread(target=self.send_worker, args=(jobs, devices), daemon=True).start()
 
+    def cancel_send(self):
+        """Stop the send: kill the Tailscale process sending right now and skip everything after it."""
+        if not self.sending or self.cancel_event.is_set():
+            return
+        self.cancel_event.set()
+        self.kill_current_send()
+        self.update_send_button()
+
+    def kill_current_send(self):
+        with self.proc_lock:
+            if self.proc is not None:
+                try:
+                    self.proc.kill()
+                except OSError:
+                    pass
+
+    def set_proc(self, proc):
+        """Called by the worker with the Tailscale process it started (None when it ended)."""
+        with self.proc_lock:
+            self.proc = proc
+            if proc is not None and self.cancel_event.is_set():
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
     def send_worker(self, jobs, devices):
         fresh, _ = load_devices(self.tailscale)
         online = {d["name"]: d["online"] for d in (fresh or [])}
+        n = len(devices)
+        cancelled = self.cancel_event.is_set
         for item_id, path, origin in jobs:
+            if cancelled():
+                break
             results = {}
-            for dev in devices:
+            for i, dev in enumerate(devices):
+                if cancelled():
+                    break
                 if fresh is not None and not online.get(dev, False):
                     results[dev] = ("device", "not online" if dev in online else "not found")
                     continue
                 self.bridge.sending.emit(item_id, dev)
-                try:
-                    r = run_tailscale(self.tailscale, ["file", "cp", path, dev + ":"])
-                    results[dev] = None if r.returncode == 0 else send_error(decode(r.stderr) + "\n" + decode(r.stdout))
-                except OSError:
-                    results[dev] = ("other", "Tailscale could not be started")
+                last = [0.0]
+
+                def progress(fraction, i=i):
+                    now = time.monotonic()
+                    if now - last[0] >= 0.05 or fraction >= 1.0:  # at most 20 updates a second
+                        last[0] = now
+                        self.bridge.progress.emit(item_id, (i + fraction) / n)
+
+                results[dev] = send_file(self.tailscale, path, dev, progress, self.set_proc)
+                self.set_proc(None)
                 if results[dev] and results[dev][1] == "not online":
                     online[dev] = False  # skip it for the rest of this batch
+            if cancelled():
+                break  # this item goes back to Ready; nothing is recycled
             if origin and not any(results.values()):
                 # Sent to every ticked device: the dropped original goes to the Recycle Bin.
                 # If any device failed it stays, so nothing is lost.
                 move_to_recycle_bin(origin)
             self.bridge.result.emit(item_id, devices, results)
-        self.bridge.send_done.emit(len(jobs), len(devices))
+        self.bridge.send_done.emit(len(jobs), n, cancelled())
 
     def on_sending(self, item_id, device):
         item = next((it for it in self.items if it.id == item_id), None)
         if item:
             item.state = "sending"
-            self.set_status(item, f"Sending to {device}", "muted", animate=True)
+            if item.progress is None:
+                item.progress = 0.0
+            self.set_status(item, f"Sending to {device}", "normal", animate=True)
 
-    def result_text(self, devices, results):
-        failed = [(d, results[d]) for d in devices if results.get(d)]
-        if not failed:
-            return None
-        if len(devices) == 1:
-            kind, msg = failed[0][1]
-            return "Failed: " + (("Device " + msg) if kind == "device" else msg)
-        parts = [(f"{d} {msg}" if kind == "device" else f"{d}: {msg}") for d, (kind, msg) in failed]
-        ok = len(devices) - len(failed)
-        prefix = f"Sent to {ok} of {len(devices)}. " if ok else ""
-        return prefix + "Failed: " + ", ".join(parts)
+    def on_progress(self, item_id, fraction):
+        item = next((it for it in self.items if it.id == item_id), None)
+        if item and item.row is not None and item.state == "sending":
+            item.progress = fraction
+            item.row.setData(COL_STATUS, PROGRESS_ROLE, fraction)
+
+    def result_lines(self, devices, results):
+        """Sent to: / device names (green), then Failed: / device: reason (red). Empty sections are left out."""
+        sent = [d for d in devices if not results.get(d)]
+        failed = [(d, results[d][1]) for d in devices if results.get(d)]
+        lines = []
+        if sent:
+            lines.append(("Sent to:", "green"))
+            lines += [(d, "green") for d in sent]
+        if failed:
+            lines.append(("Failed:", "red"))
+            lines += [(f"{d}: {msg}", "red") for d, msg in failed]
+        return lines
 
     def handle_result(self, item_id, devices, results):
         self.batch_ids.discard(item_id)
         item = next((it for it in self.items if it.id == item_id), None)
         if not item:
             return
-        failure = self.result_text(devices, results)
-        if failure:
-            item.state = "failed"
-            self.set_status(item, failure, "red")
-        else:
-            item.state = "done"
-            if self.settings["clear_after_send"]:
-                self.remove_item(item, quiet=True)
-            else:
-                self.set_status(item, "Done", "green")
+        item.progress = None
+        failed = any(results.get(d) for d in devices)
+        item.state = "failed" if failed else "done"
+        if not failed and self.settings["clear_after_send"]:
+            self.remove_item(item, quiet=True)
+            return
+        lines = self.result_lines(devices, results)
+        self.set_status(item, "\n".join(t for t, _ in lines), "red" if failed else "green", lines=lines)
 
-    def handle_send_done(self, n_items, n_devices):
+    def handle_send_done(self, n_items, n_devices, cancelled):
         self.sending = False
+        for it in self.items:
+            if it.id in self.batch_ids:  # not finished: cancelled before or while it was sent
+                it.state = "ready"
+                it.progress = None
+                self.set_status(it, "Ready", "muted")
         self.batch_ids = set()
-        if any(it.state == "failed" for it in self.items):
-            self.set_notice("Items that failed are still in the list. Press Send to try them again.", "red")
+        if cancelled:
+            self.set_notice("")
+        elif any(it.state == "failed" for it in self.items):
+            self.set_notice("Some items failed. Press send to try again", "red")
         else:
             items = f"{n_items} item" + ("" if n_items == 1 else "s")
             devs = f"{n_devices} device" + ("" if n_devices == 1 else "s")
@@ -1596,9 +1778,7 @@ class App:
         self.tick = (self.tick + 1) % 3
         for it in self.items:
             if it.animate and it.row is not None:
-                it.row.setText(COL_STATUS, self.status_display(it))
-        if self.sending:
-            self.update_send_button()
+                self.show_status(it, relayout=False)
 
     def set_notice(self, text, kind="muted"):
         self.notice.setText(text)
@@ -1664,6 +1844,8 @@ class App:
             answer = QMessageBox.question(self.win, APP_NAME, "A send is still running. Quit anyway?")
             if answer != QMessageBox.StandardButton.Yes:
                 return False
+            self.cancel_event.set()  # stop the send so Tailscale isn't left running after we quit
+            self.kill_current_send()
         self.save_geometry()
         save_settings(self.settings)
         self.stop_tray()
