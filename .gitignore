@@ -1,19 +1,10 @@
-# Notes kept out of the repo
-CLAUDE.md
-SPEC.md
-
-# Build output
 dist/
 build/
 *.spec
-
-# Python
 __pycache__/
 *.py[cod]
 .venv/
 venv/
-
-# Scratch folders made by the dev scripts
 dev/appdata_timing/
 dev/appdata_frozen/
 dev/testdata/
