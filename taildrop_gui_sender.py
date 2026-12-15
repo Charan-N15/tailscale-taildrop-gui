@@ -20,7 +20,7 @@ from PySide6.QtGui import (QColor, QFont, QFontMetrics, QGuiApplication, QIcon, 
                            QPainter, QPalette, QPen, QPixmap, QPolygonF, QShortcut)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QFileDialog, QFrame,
                                QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
-                               QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QStackedWidget, QStyle,
+                               QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QStackedWidget, QStyle,
                                QStyledItemDelegate, QStyleOptionViewItem, QSystemTrayIcon, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget)
 
@@ -30,6 +30,8 @@ APP_NAME = "Taildrop GUI Sender"
 APP_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "TaildropGUISender")
 SETTINGS_PATH = os.path.join(APP_DIR, "settings.json")
 INSTANCE_PATH = os.path.join(APP_DIR, "instance.json")
+HISTORY_PATH = os.path.join(APP_DIR, "history.json")
+HISTORY_LIMIT = 1000  # newest entries kept per list
 TEMP_ROOT = os.path.join(tempfile.gettempdir(), "TaildropGUISender")
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 CREATE_NO_WINDOW = 0x08000000
@@ -50,6 +52,7 @@ DEFAULT_SETTINGS = {
     "tray": False,
     "send_to_menu": False,
     "move_dropped": False,  # after a dropped file or folder is sent everywhere, move the original to the Recycle Bin
+    "receive_folder": "",  # move received files here (empty: leave them in Downloads, where Tailscale puts them)
     "selected_devices": [],
     "geometry": "",
 }
@@ -92,6 +95,48 @@ def save_settings(settings):
         os.replace(tmp, SETTINGS_PATH)
     except OSError:
         pass
+
+
+def load_history():
+    history = {"sent": [], "received": []}
+    try:
+        with open(HISTORY_PATH, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        for key in history:
+            if isinstance(saved.get(key), list):
+                history[key] = [e for e in saved[key] if isinstance(e, dict)][-HISTORY_LIMIT:]
+    except (OSError, ValueError, AttributeError):
+        pass
+    return history
+
+
+def save_history(history):
+    try:
+        os.makedirs(APP_DIR, exist_ok=True)
+        tmp = HISTORY_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({k: v[-HISTORY_LIMIT:] for k, v in history.items()}, f, indent=1)
+        os.replace(tmp, HISTORY_PATH)
+    except OSError:
+        pass
+
+
+def now_text():
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def downloads_dir():
+    """The user's Downloads folder (wherever it was moved to), which is where Tailscale saves received files."""
+    path = ctypes.c_wchar_p()
+    guid = _GUID.parse("374DE290-123F-4565-9164-39C4925E467B")  # FOLDERID_Downloads
+    try:
+        if ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(path)) == 0:
+            result = path.value
+            ctypes.windll.ole32.CoTaskMemFree(path)
+            return result
+    except (OSError, AttributeError):
+        pass
+    return os.path.join(os.path.expanduser("~"), "Downloads")
 
 
 def decode(data):
@@ -563,6 +608,105 @@ class InstanceServer:
             pass
 
 
+# ----------------------------------------------------------------------------- receiving
+
+class IncomingWatcher:
+    """Listens to Tailscale's event stream (`tailscale debug watch-ipn`) and calls on_file(info) from its own
+    thread for every file that finishes arriving on this PC. Tailscale doesn't say which device sent it.
+    Restarts the stream if it ends (Tailscale restarted or stopped). Only sees files while the app runs."""
+
+    def __init__(self, exe, on_file):
+        self.exe = exe
+        self.on_file = on_file
+        self.proc = None
+        self.stopped = False
+        self.seen = set()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while not self.stopped:
+            try:
+                self.proc = subprocess.Popen(
+                    [self.exe, "debug", "watch-ipn", "--peer-changes=false", "--peer-patches=false"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    creationflags=CREATE_NO_WINDOW)
+                self.read(self.proc.stdout)
+            except OSError:
+                pass
+            if not self.stopped:
+                time.sleep(10)
+
+    def read(self, stream):
+        decoder, buf = json.JSONDecoder(), ""
+        for chunk in iter(lambda: stream.read1(65536), b""):
+            buf += chunk.decode("utf-8", errors="replace")
+            while True:
+                buf = buf.lstrip()
+                if not buf:
+                    break
+                try:
+                    msg, end = decoder.raw_decode(buf)
+                except ValueError:
+                    if len(buf) > 5_000_000:  # never grow without bound on something unexpected
+                        buf = ""
+                    break
+                buf = buf[end:]
+                files = msg.get("IncomingFiles") if isinstance(msg, dict) else None
+                for f in files or []:
+                    key = (f.get("Name"), f.get("Started"))
+                    if f.get("Done") and key not in self.seen:
+                        self.seen.add(key)
+                        self.on_file(f)
+
+    def stop(self):
+        self.stopped = True
+        if self.proc is not None:
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+
+
+_claimed_lock = threading.Lock()
+_claimed = set()  # received files already matched, so two arrivals never claim the same file
+
+
+def find_received_file(name, size, since, folder, timeout=20.0):
+    """Tailscale saves a received file in its own inbox, then the Tailscale app moves it into Downloads about a
+    second later, adding " (1)" etc. if the name is taken. Find that new file: same name (or name + " (n)"),
+    same size, created after it arrived. Returns its path, or None."""
+    stem, ext = os.path.splitext(name)
+    pattern = re.compile(re.escape(stem) + r"( \(\d+\))?" + re.escape(ext) + "$", re.IGNORECASE)
+    end = time.time() + timeout
+    while time.time() < end:
+        best = None
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            names = []
+        for n in names:
+            if not pattern.match(n):
+                continue
+            full = os.path.join(folder, n)
+            try:
+                st = os.stat(full)
+            except OSError:
+                continue
+            if st.st_ctime < since - 10 or (size and size > 0 and st.st_size != size):
+                continue
+            if os.path.normcase(full) in _claimed:
+                continue
+            if best is None or st.st_ctime > best[0]:
+                best = (st.st_ctime, full)
+        if best:
+            with _claimed_lock:
+                if os.path.normcase(best[1]) not in _claimed:
+                    _claimed.add(os.path.normcase(best[1]))
+                    return best[1]
+        time.sleep(0.5)
+    return None
+
+
 # ----------------------------------------------------------------------------- data
 
 class Item:
@@ -608,6 +752,7 @@ class Bridge(QObject):
     send_done = Signal(int, int, bool)
     zipped = Signal(int, object, object, object)
     opened = Signal(object)
+    received = Signal(object)  # a history entry for a file that arrived on this PC
 
 
 # ----------------------------------------------------------------------------- widgets
@@ -707,6 +852,30 @@ class DeviceGrid(QWidget):
         for c in range(max(self.grid.columnCount(), cols + 1)):
             self.grid.setColumnMinimumWidth(c, cell if c < cols else 0)
             self.grid.setColumnStretch(c, 1 if c == cols else 0)
+
+
+class ElidedLabel(QLabel):
+    """A one-line label that shortens long text in the middle (a long folder path) instead of
+    widening the window. The full text shows on hover."""
+
+    def __init__(self, text=""):
+        super().__init__()
+        self.full = ""
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setText(text)
+
+    def setText(self, text):
+        self.full = text
+        self.setToolTip(text)
+        super().setText(text)
+        self.update()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setPen(self.palette().color(QPalette.ColorRole.WindowText))
+        shown = self.fontMetrics().elidedText(self.full, Qt.TextElideMode.ElideMiddle, self.width())
+        p.drawText(self.rect(), int(Qt.AlignmentFlag.AlignLeft.value | Qt.AlignmentFlag.AlignVCenter.value), shown)
+        p.end()
 
 
 class StatusDelegate(QStyledItemDelegate):
@@ -883,6 +1052,9 @@ class App:
         self.notice_kind = "muted"
 
         self.settings_view = None  # built the first time Settings is opened
+        self.history_view = None  # built the first time History is opened
+        self.history = load_history()
+        self.watcher = None
         self.temp_dir = os.path.join(TEMP_ROOT, uuid.uuid4().hex[:8])
         os.makedirs(self.temp_dir, exist_ok=True)
 
@@ -894,6 +1066,7 @@ class App:
         self.bridge.send_done.connect(self.handle_send_done)
         self.bridge.zipped.connect(self.handle_zipped)
         self.bridge.opened.connect(self.on_opened)
+        self.bridge.received.connect(self.on_received)
 
         self.icon = make_icon()
         qapp.setWindowIcon(self.icon)
@@ -950,6 +1123,8 @@ class App:
         QTimer.singleShot(0, self.finish_startup)
 
     def finish_startup(self):
+        if self.tailscale:
+            self.watcher = IncomingWatcher(self.tailscale, self.on_incoming_file)
         if self.settings["tray"]:
             self.ensure_tray()
             if self.startup and self.tray is None:  # no tray to hide in: start minimized instead
@@ -1071,6 +1246,9 @@ class App:
         settings = QPushButton("Settings")
         settings.clicked.connect(self.show_settings)
         bar.addWidget(settings)
+        history = QPushButton("History")
+        history.clicked.connect(self.show_history)
+        bar.addWidget(history)
         bar.addStretch(1)
         self.btn_retry = QPushButton("Retry")  # shown only while something has failed
         self.btn_retry.clicked.connect(self.retry_failed)
@@ -1178,6 +1356,25 @@ class App:
         check("Zip folders automatically so they can be sent", self.settings["zip_folders"],
               lambda on: self.set_setting("zip_folders", on))
 
+        section("Receiving")
+        recv = QHBoxLayout()
+        recv.setSpacing(6)
+        recv.addWidget(QLabel("Save received files to:"))
+        self.recv_path = ElidedLabel()
+        recv.addWidget(self.recv_path, 1)
+        change = QPushButton("Change...")
+        change.clicked.connect(self.choose_receive_folder)
+        recv.addWidget(change)
+        self.btn_recv_reset = QPushButton("Use Downloads")
+        self.btn_recv_reset.clicked.connect(lambda: self.set_receive_folder(""))
+        recv.addWidget(self.btn_recv_reset)
+        f.addLayout(recv)
+        f.addSpacing(2)
+        recv_note = QLabel("Only works while the app is running")
+        self.set_label_color(recv_note, "muted")
+        f.addWidget(recv_note)
+        self.show_receive_folder()
+
         section("Names for pasted items")
         names = QGridLayout()
         names.setColumnStretch(1, 1)
@@ -1221,6 +1418,142 @@ class App:
         self.update_size_buttons()
         self.stack.addWidget(page)
 
+    # ------------------------------------------------------------------ history view
+
+    def build_history(self):
+        page = self.history_view = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(14, 12, 14, 12)
+        title = QLabel("History")
+        title.setFont(self.title_font)
+        outer.addWidget(title)
+
+        tabs = QHBoxLayout()
+        tabs.setSpacing(6)
+        self.btn_hist_sent = QPushButton("Sent")
+        self.btn_hist_recv = QPushButton("Received")
+        group = QButtonGroup(page)
+        group.setExclusive(True)
+        for b in (self.btn_hist_sent, self.btn_hist_recv):
+            b.setCheckable(True)
+            group.addButton(b)
+            tabs.addWidget(b)
+        tabs.addStretch(1)
+        self.btn_hist_sent.setChecked(True)
+        group.buttonClicked.connect(lambda b: self.fill_history())
+        outer.addSpacing(8)
+        outer.addLayout(tabs)
+
+        self.hist_note = QLabel("Only files that were received while the app was running will show up here")
+        self.hist_note.setWordWrap(True)
+        self.set_label_color(self.hist_note, "muted")
+        outer.addSpacing(6)
+        outer.addWidget(self.hist_note)
+        outer.addSpacing(6)
+
+        lst = self.hist_list = QTreeWidget()
+        lst.setRootIsDecorated(False)
+        lst.setUniformRowHeights(False)
+        lst.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        lst.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        lst.itemDoubleClicked.connect(self.open_history_item)
+        self.hist_to_delegate = StatusDelegate(lst)  # colored "device: sent / failed" lines
+        self.hist_plain_delegate = QStyledItemDelegate(lst)
+        outer.addWidget(lst, 1)
+
+        bottom = QHBoxLayout()  # Back sits bottom left, where the Settings button is on the main view
+        back = QPushButton("Back")
+        back.clicked.connect(self.show_main)
+        bottom.addWidget(back)
+        bottom.addStretch(1)
+        outer.addSpacing(8)
+        outer.addLayout(bottom)
+        self.stack.addWidget(page)
+
+    def show_history(self):
+        if self.history_view is None:
+            self.build_history()
+        self.hide_text_box()
+        self.fill_history()
+        self.stack.setCurrentWidget(self.history_view)
+
+    def fill_history(self):
+        sent = self.btn_hist_sent.isChecked()
+        self.hist_note.setVisible(not sent)
+        lst = self.hist_list
+        lst.clear()
+        lst.setItemDelegateForColumn(2, self.hist_to_delegate if sent else self.hist_plain_delegate)
+        headers = ["Name", "Size", "To", "Date"] if sent else ["Name", "Size", "Date"]
+        lst.setColumnCount(len(headers))
+        lst.setHeaderLabels(headers)
+        h = lst.header()
+        h.setStretchLastSection(False)
+        h.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        h.resizeSection(1, 78)
+        if sent:
+            h.resizeSection(2, 160)
+        h.resizeSection(len(headers) - 1, 130)
+        for e in reversed(self.history["sent" if sent else "received"]):
+            date = str(e.get("time", ""))[:16]
+            if sent:
+                results = e.get("results") or []
+                lines = [(f"{d}: {r}", "green" if r == "sent" else "red") for d, r, _ in results]
+                row = QTreeWidgetItem([e.get("name", ""), format_size(e.get("size")),
+                                       "\n".join(t for t, _ in lines), date])
+                row.setData(2, LINES_ROLE, lines)
+                row.setToolTip(2, "\n".join(f"{d}: {why}" if why else f"{d}: {r}" for d, r, why in results))
+            else:
+                row = QTreeWidgetItem([e.get("name", ""), format_size(e.get("size")), date])
+                row.setData(0, Qt.ItemDataRole.UserRole, e.get("path", ""))
+                if e.get("path"):
+                    row.setToolTip(0, e["path"])
+            lst.addTopLevelItem(row)
+
+    def open_history_item(self, row, column):
+        """Double-clicking a received file shows it in Explorer."""
+        path = row.data(0, Qt.ItemDataRole.UserRole)
+        if path and os.path.exists(path):
+            subprocess.Popen(f'explorer /select,"{path}"')
+        elif path and os.path.isdir(os.path.dirname(path)):
+            os.startfile(os.path.dirname(path))
+
+    def add_history(self, kind, entry):
+        self.history[kind].append(entry)
+        del self.history[kind][:-HISTORY_LIMIT]
+        save_history(self.history)
+        if self.history_view is not None and self.stack.currentWidget() is self.history_view:
+            self.fill_history()
+
+    # ------------------------------------------------------------------ receiving
+
+    def on_incoming_file(self, info):
+        """From the watcher's thread: a file finished arriving. Find it and file it away in its own thread."""
+        threading.Thread(target=self.place_received, args=(info, time.time()), daemon=True).start()
+
+    def place_received(self, info, arrived):
+        name = info.get("Name") or ""
+        size = info.get("DeclaredSize")
+        path = find_received_file(name, size, arrived, downloads_dir())
+        target = self.settings.get("receive_folder") or ""
+        if path and target and os.path.isdir(target) and \
+                os.path.normcase(os.path.dirname(path)) != os.path.normcase(os.path.abspath(target)):
+            dest = unique_path(target, os.path.basename(path))
+            try:
+                shutil.move(path, dest)
+                path = dest
+            except OSError:
+                pass  # left in Downloads
+        try:
+            size = os.path.getsize(path) if path else size
+        except OSError:
+            pass
+        self.bridge.received.emit({"name": os.path.basename(path) if path else name,
+                                   "size": size if isinstance(size, int) and size >= 0 else None,
+                                   "time": now_text(), "path": path or ""})
+
+    def on_received(self, entry):
+        self.add_history("received", entry)
+
     def show_main(self):
         self.stack.setCurrentWidget(self.main)
 
@@ -1230,6 +1563,25 @@ class App:
         self.hide_text_box()
         self.settings_notice.setText("")
         self.stack.setCurrentWidget(self.settings_view)
+
+    def show_receive_folder(self):
+        if self.settings_view is None:  # Settings not built yet: shown when it is
+            return
+        folder = self.settings.get("receive_folder") or ""
+        self.recv_path.setText(folder or downloads_dir())
+        self.btn_recv_reset.setEnabled(bool(folder))
+
+    def choose_receive_folder(self):
+        start = self.settings.get("receive_folder") or downloads_dir()
+        path = QFileDialog.getExistingDirectory(self.win, "Save received files to", start)
+        if path:
+            path = os.path.abspath(path)
+            same_as_downloads = os.path.normcase(path) == os.path.normcase(os.path.abspath(downloads_dir()))
+            self.set_receive_folder("" if same_as_downloads else path)
+
+    def set_receive_folder(self, path):
+        self.set_setting("receive_folder", path)
+        self.show_receive_folder()
 
     def set_setting(self, key, value):
         self.settings[key] = value
@@ -1873,6 +2225,10 @@ class App:
         item = next((it for it in self.items if it.id == item_id), None)
         if not item:
             return
+        self.add_history("sent", {
+            "name": item.name, "size": item.size, "time": now_text(),
+            "results": [[d, "sent" if results[d] is None else "failed", "" if results[d] is None else results[d][1]]
+                        for d in devices if d in results]})
         for dev in devices:
             if dev not in results:
                 continue
@@ -2013,6 +2369,8 @@ class App:
                 return False
             self.cancel_event.set()  # stop the send so Tailscale isn't left running after we quit
             self.kill_current_send()
+        if self.watcher is not None:
+            self.watcher.stop()
         self.save_geometry()
         save_settings(self.settings)
         self.stop_tray()
