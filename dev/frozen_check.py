@@ -1,7 +1,8 @@
 ﻿"""Launch the built exe with a PNG and a folder, with the tray setting on, then check:
-thumbnail + zip render (screenshot), tray works (closing hides instead of quitting)."""
+thumbnail + zip render (screenshot), tray works (closing hides instead of quitting).
+Usage: frozen_check.py <exe> <out.png>. Needs PySide6 (in requirements.txt)."""
 import ctypes, ctypes.wintypes as wt, json, os, subprocess, sys, time
-from PIL import Image
+from PySide6.QtGui import QColor, QImage
 exe, out = sys.argv[1], sys.argv[2]
 here = os.path.dirname(os.path.abspath(__file__))
 appdata = os.path.join(here, "appdata_frozen")
@@ -9,11 +10,14 @@ os.makedirs(os.path.join(appdata, "TaildropGUISender"), exist_ok=True)
 json.dump({"tray": True}, open(os.path.join(appdata, "TaildropGUISender", "settings.json"), "w"))
 os.makedirs(os.path.join(here, "testdata"), exist_ok=True)
 png = os.path.join(here, "testdata", "preview.png")
-Image.new("RGB", (200, 120), (30, 140, 90)).save(png)
+img = QImage(200, 120, QImage.Format.Format_RGB32)
+img.fill(QColor(30, 140, 90))
+img.save(png)
 folder = os.path.join(here, "testdata", "TGS test folder")
 os.makedirs(os.path.join(folder, "sub"), exist_ok=True)
 open(os.path.join(folder, "a.txt"), "w").write("a")
 env = dict(os.environ, APPDATA=appdata)
+ctypes.windll.shcore.SetProcessDpiAwareness(2)
 user32 = ctypes.windll.user32
 TITLE = "Taildrop GUI Sender"
 
@@ -43,7 +47,7 @@ class BIH(ctypes.Structure):
     _fields_ = [("biSize", wt.DWORD), ("biWidth", ctypes.c_long), ("biHeight", ctypes.c_long), ("biPlanes", wt.WORD), ("biBitCount", wt.WORD), ("biCompression", wt.DWORD), ("biSizeImage", wt.DWORD), ("a", ctypes.c_long), ("b", ctypes.c_long), ("c", wt.DWORD), ("d", wt.DWORD)]
 bi = BIH(ctypes.sizeof(BIH), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
 gdi.GetDIBits(mdc, bmp, 0, h, buf, ctypes.byref(bi), 0)
-Image.frombuffer("RGB", (w, h), buf, "raw", "BGRX", 0, 1).save(out)
+QImage(buf.raw, w, h, QImage.Format.Format_RGB32).copy().save(out)
 user32.PostMessageW(hwnd, 0x0010, 0, 0)  # close button
 time.sleep(1.5)
 print("after close: process alive =", p.poll() is None, "| window visible =", bool(user32.IsWindowVisible(hwnd)))

@@ -4,7 +4,6 @@ import ctypes
 import datetime
 import json
 import os
-import queue
 import re
 import shutil
 import socket
@@ -16,21 +15,16 @@ import time
 import uuid
 import zlib
 
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
-from tkinter import font as tkfont
+from PySide6.QtCore import QBuffer, QByteArray, QEvent, QIODevice, QObject, QPointF, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import (QColor, QFont, QFontMetrics, QGuiApplication, QIcon, QImage, QImageReader, QKeySequence,
+                           QPainter, QPalette, QPen, QPixmap, QPolygonF, QShortcut)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QFileDialog, QFrame,
+                               QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
+                               QPlainTextEdit, QPushButton, QRadioButton, QScrollArea, QStackedWidget,
+                               QStyledItemDelegate, QStyleOptionViewItem, QSystemTrayIcon, QTreeWidget,
+                               QTreeWidgetItem, QVBoxLayout, QWidget)
 
-# Pillow, zipfile and pystray are imported where they are used, so the window opens faster.
-
-try:
-    from tkinterdnd2 import DND_FILES, DND_TEXT, TkinterDnD
-
-    class Root(tk.Tk, TkinterDnD.DnDWrapper):
-        """Tk root with drag and drop methods. The tkdnd library itself is loaded
-        after the window is on screen (see App.finish_startup)."""
-except Exception:  # drag and drop is optional
-    TkinterDnD = None
-    Root = tk.Tk
+# zipfile is imported where it is used.
 
 APP_NAME = "Taildrop GUI Sender"
 APP_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "TaildropGUISender")
@@ -59,17 +53,14 @@ DEFAULT_SETTINGS = {
     "geometry": "",
 }
 
-# Colors
-LIST_BG = "#FFFFFF"
-HEADER_BG = "#F5F5F5"
-BORDER = "#B4B4B4"
-SEPARATOR = "#ECECEC"
-DROP_BORDER = "#0078D7"
-DROP_BG = "#E5F1FB"
-MUTED = "#6B6B6B"
-RED = "#C42B1C"
-GREEN = "#107C10"
-X_FG = "#8A8A8A"
+# Status colors as (light mode, dark mode). Everything else uses the system's own colors.
+STATUS_COLORS = {
+    "red": ("#C42B1C", "#FF99A4"),
+    "green": ("#107C10", "#6CCB5F"),
+}
+
+# List columns
+COL_X, COL_PREVIEW, COL_NAME, COL_TYPE, COL_SIZE, COL_STATUS = range(6)
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -233,15 +224,6 @@ def unique_path(folder, filename):
     return path
 
 
-def clipboard_has_format(name):
-    try:
-        user32 = ctypes.windll.user32
-        fmt = user32.RegisterClipboardFormatW(name)
-        return bool(fmt and user32.IsClipboardFormatAvailable(fmt))
-    except Exception:
-        return False
-
-
 def launch_command():
     """(program, arguments) that start this app, for the Run key and the Send to shortcut."""
     if getattr(sys, "frozen", False):
@@ -289,7 +271,7 @@ def create_shortcut(path, target, args, description):
     """Write a .lnk file with the Windows Shell's own ShellLink object (what Explorer uses),
     called directly through ctypes. No PowerShell, no extra process."""
     ole32 = ctypes.OleDLL("ole32")
-    init = ctypes.windll.ole32.CoInitialize(None)  # 0 or 1: we must balance it; tkdnd may have done it already
+    init = ctypes.windll.ole32.CoInitialize(None)  # 0 or 1: we must balance it; Qt may have done it already
     try:
         link = ctypes.c_void_p()
         ole32.CoCreateInstance(ctypes.byref(_GUID.parse("00021401-0000-0000-C000-000000000046")), None, 1,
@@ -325,35 +307,35 @@ def set_send_to_menu(enabled):
         raise OSError("The shortcut could not be created.")
 
 
-def make_icon_image(size=64):
-    """Placeholder icon for the tray: plain dark square with an up arrow."""
-    from PIL import Image, ImageDraw
-    img = Image.new("RGBA", (size, size), (43, 43, 43, 255))
-    d = ImageDraw.Draw(img)
-    s = size / 64
-    d.polygon([(32 * s, 12 * s), (52 * s, 34 * s), (40 * s, 34 * s), (40 * s, 52 * s),
-               (24 * s, 52 * s), (24 * s, 34 * s), (12 * s, 34 * s)], fill=(255, 255, 255, 255))
-    return img
+def make_icon():
+    """Placeholder icon (window and tray): plain dark square with an up arrow."""
+    icon = QIcon()
+    for size in (16, 20, 24, 32, 40, 48, 64, 128, 256):
+        pm = QPixmap(size, size)
+        pm.fill(QColor("#2b2b2b"))
+        p = QPainter(pm)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor("#ffffff"))
+        s = size / 64
+        p.drawPolygon(QPolygonF([QPointF(x * s, y * s) for x, y in
+                                 ((32, 12), (52, 34), (40, 34), (40, 52), (24, 52), (24, 34), (12, 34))]))
+        p.end()
+        icon.addPixmap(pm)
+    return icon
 
 
-def make_icon_photo(size=32):
-    """The same placeholder icon as a Tk image, so the window needs no Pillow at startup."""
-    photo = tk.PhotoImage(width=size, height=size)
-    photo.put("#2b2b2b", to=(0, 0, size, size))
-    s = size / 64
-    for y in range(size):
-        yy = (y + 0.5) / s
-        if 12 <= yy < 34:
-            half = (yy - 12) / 22 * 20
-            x0, x1 = 32 - half, 32 + half
-        elif 34 <= yy < 52:
-            x0, x1 = 24, 40
-        else:
-            continue
-        a, b = int(round(x0 * s)), int(round(x1 * s))
-        if b > a:
-            photo.put("#ffffff", to=(a, y, b, y + 1))
-    return photo
+def is_dark():
+    return QGuiApplication.styleHints().colorScheme() == Qt.ColorScheme.Dark
+
+
+def color_for(kind):
+    """'red' / 'green' (status), 'muted' (secondary text) or 'normal'."""
+    if kind in STATUS_COLORS:
+        return QColor(STATUS_COLORS[kind][1 if is_dark() else 0])
+    if kind == "muted":
+        return QApplication.palette().color(QPalette.ColorRole.PlaceholderText)
+    return QApplication.palette().color(QPalette.ColorRole.WindowText)
 
 
 # ----------------------------------------------------------------------------- single instance
@@ -370,6 +352,7 @@ def another_instance_running():
     name = "Local\\TaildropGUISender-%08x" % zlib.crc32(os.path.normcase(APP_DIR).encode("utf-8"))
     _instance_mutex = kernel32.CreateMutexW(None, False, name)
     return ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+
 
 def forward_to_running_instance(paths):
     """If the app is already open, hand it our files and return True."""
@@ -451,10 +434,9 @@ class Item:
         self.is_image = os.path.splitext(name)[1].lower() in IMAGE_EXTS
         self.state = "ready"  # ready, zipping, broken, queued, sending, done, failed
         self.status = "Ready"
-        self.status_color = MUTED
+        self.status_kind = "muted"
         self.animate = False
-        self.row = None
-        self.status_label = None
+        self.row = None  # QTreeWidgetItem
 
     def discard_temp(self):
         if self.temp and self.path:
@@ -464,18 +446,231 @@ class Item:
                 pass
 
 
+class Bridge(QObject):
+    """Worker threads talk to the window only through these signals (Qt delivers them on the UI thread)."""
+    devices = Signal(object, object)
+    sending = Signal(int, str)
+    result = Signal(int, object, object)
+    send_done = Signal(int, int)
+    zipped = Signal(int, object, object, object)
+    opened = Signal(object)
+
+
+# ----------------------------------------------------------------------------- widgets
+
+class Window(QWidget):
+    """The one top-level window. Forwards close, focus, theme and drag and drop events to the App."""
+
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self.setAcceptDrops(True)
+
+    def closeEvent(self, event):
+        if self.app.on_close():
+            event.accept()
+        else:
+            event.ignore()
+
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.ActivationChange and self.isActiveWindow():
+            self.app.on_focus()
+        super().changeEvent(event)
+
+    def event(self, event):
+        if event.type() in (QEvent.Type.ApplicationPaletteChange, QEvent.Type.ThemeChange) and hasattr(self, "app"):
+            QTimer.singleShot(0, self.app.apply_colors)
+        return super().event(event)
+
+    def dragEnterEvent(self, event):
+        self.app.on_drag_enter(event)
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls() or event.mimeData().hasText():
+            event.setDropAction(Qt.DropAction.CopyAction)
+            event.accept()
+        else:
+            event.ignore()
+
+    def dragLeaveEvent(self, event):
+        self.app.set_drop_highlight(False)
+
+    def dropEvent(self, event):
+        self.app.on_drop(event)
+
+
+class DeviceGrid(QWidget):
+    """Device checkboxes in as many columns as fit, or a message when there are none."""
+
+    def __init__(self):
+        super().__init__()
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        self.msg = QLabel()
+        self.msg.setWordWrap(True)
+        outer.addWidget(self.msg)
+        self.inner = QWidget()
+        self.grid = QGridLayout(self.inner)
+        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setHorizontalSpacing(12)
+        self.grid.setVerticalSpacing(2)
+        outer.addWidget(self.inner)
+        self.checks = []
+        self.cols = 0
+
+    def show_message(self, text):
+        self.set_checks([])
+        self.msg.setText(text)
+        self.msg.show()
+
+    def set_checks(self, checks):
+        for cb in self.checks:
+            self.grid.removeWidget(cb)
+            cb.hide()
+            cb.deleteLater()
+        self.checks = checks
+        self.cols = 0
+        self.msg.setVisible(not checks)
+        self.inner.setVisible(bool(checks))
+        self.relayout()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.relayout()
+
+    def relayout(self):
+        if not self.checks:
+            return
+        cell = max(190, max(cb.sizeHint().width() for cb in self.checks) + 16)
+        cols = max(1, self.width() // cell)
+        if cols == self.cols:
+            return
+        self.cols = cols
+        for cb in self.checks:
+            self.grid.removeWidget(cb)
+        for i, cb in enumerate(self.checks):
+            self.grid.addWidget(cb, i // cols, i % cols, Qt.AlignmentFlag.AlignLeft)
+        for c in range(max(self.grid.columnCount(), cols + 1)):
+            self.grid.setColumnMinimumWidth(c, cell if c < cols else 0)
+            self.grid.setColumnStretch(c, 1 if c == cols else 0)
+
+
+class WrapDelegate(QStyledItemDelegate):
+    """Wraps long status text onto more lines instead of cutting it off."""
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        option.features |= QStyleOptionViewItem.ViewItemFeature.WrapText
+
+    def sizeHint(self, option, index):
+        base = super().sizeHint(option, index)
+        width = self.parent().header().sectionSize(index.column()) - 10
+        rect = QFontMetrics(option.font).boundingRect(QRect(0, 0, max(20, width), 100000),
+                                                      Qt.TextFlag.TextWordWrap, index.data() or "")
+        return QSize(base.width(), max(base.height(), rect.height() + 10))
+
+
+class FileList(QTreeWidget):
+    """The list of things to send. Also shows the drop hint and the drag highlight."""
+
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+        self.dragging = False
+        self.hover = None
+        self.setColumnCount(6)
+        self.setHeaderLabels(["", "", "Name", "Type", "Size", "Status"])
+        self.setRootIsDecorated(False)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.setUniformRowHeights(False)
+        self.setMouseTracking(True)
+        self.setItemDelegateForColumn(COL_STATUS, WrapDelegate(self))
+        h = self.header()
+        h.setStretchLastSection(False)
+        h.setSectionsMovable(False)
+        h.setSectionResizeMode(COL_X, QHeaderView.ResizeMode.Fixed)
+        h.setSectionResizeMode(COL_PREVIEW, QHeaderView.ResizeMode.Fixed)
+        h.setSectionResizeMode(COL_NAME, QHeaderView.ResizeMode.Stretch)
+        h.resizeSection(COL_X, 30)
+        h.resizeSection(COL_TYPE, 64)
+        h.resizeSection(COL_SIZE, 78)
+        h.resizeSection(COL_STATUS, 250)
+        h.sectionResized.connect(lambda *a: self.relayout())
+
+    def relayout(self):
+        """Row heights depend on the status text, so recompute them after it changes."""
+        self.scheduleDelayedItemsLayout()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        empty = self.topLevelItemCount() == 0
+        if not (empty or self.dragging):
+            return
+        p = QPainter(self.viewport())
+        rect = self.viewport().rect()
+        accent = self.palette().color(QPalette.ColorRole.Highlight)
+        if self.dragging:
+            fill = QColor(accent)
+            fill.setAlpha(28)
+            p.fillRect(rect, fill)
+            p.setPen(QPen(accent, 2))
+            p.drawRect(rect.adjusted(1, 1, -1, -1))
+        if empty:
+            p.setPen(accent if self.dragging else color_for("muted"))
+            p.drawText(rect, Qt.AlignmentFlag.AlignCenter,
+                       "Drop to add" if self.dragging else "Drop files, folders, or text here")
+        p.end()
+
+    def _x_item_at(self, pos):
+        row = self.itemAt(pos)
+        return row if row is not None and self.columnAt(pos.x()) == COL_X else None
+
+    def set_hover(self, row):
+        if row is self.hover:
+            return
+        if self.hover is not None:
+            try:
+                self.hover.setForeground(COL_X, color_for("muted"))
+            except RuntimeError:  # row was removed
+                pass
+        self.hover = row
+        if row is not None:
+            row.setForeground(COL_X, color_for("red"))
+            self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+        else:
+            self.viewport().unsetCursor()
+
+    def mouseMoveEvent(self, event):
+        self.set_hover(self._x_item_at(event.position().toPoint()))
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self.set_hover(None)
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event):
+        row = self._x_item_at(event.position().toPoint())
+        if row is not None and event.button() == Qt.MouseButton.LeftButton:
+            self.set_hover(None)
+            self.app.remove_item_by_id(row.data(COL_X, Qt.ItemDataRole.UserRole))
+            return
+        super().mousePressEvent(event)
+
+
 # ----------------------------------------------------------------------------- app
 
 class App:
-    def __init__(self, initial_paths, startup):
+    def __init__(self, qapp, initial_paths, startup):
+        self.qapp = qapp
         self.settings = load_settings()
         self.tailscale = find_tailscale()
-        self.events = queue.Queue()
         self.items = []
         self.devices = []
         self.device_error = None
-        self.device_vars = {}
-        self.device_checks = []
+        self.device_checks = {}
         self.device_key = None
         self.selected = set(self.settings["selected_devices"])
         self.sending = False
@@ -484,354 +679,387 @@ class App:
         self.last_refresh = 0.0
         self.tick = 0
         self.tray = None
+        self.tray_menu = None
         self.thumbs = {}
         self.dragging = False
+        self.label_kinds = {}  # QLabel -> color kind, re-applied when Windows switches light/dark
+        self.notice_kind = "muted"
 
         self.settings_view = None  # built the first time Settings is opened
         self.temp_dir = os.path.join(TEMP_ROOT, uuid.uuid4().hex[:8])
         os.makedirs(self.temp_dir, exist_ok=True)
 
-        self.root = Root()
-        self.root.title(APP_NAME)
-        self.scale = self.root.winfo_fpixels("1i") / 96.0
-        self.root.minsize(int(600 * self.scale), int(460 * self.scale))
-        self.root.geometry(self.settings["geometry"] or f"{int(760 * self.scale)}x{int(560 * self.scale)}")
-        self.icon_photo = make_icon_photo()
-        self.root.iconphoto(True, self.icon_photo)
+        self.bridge = Bridge()
+        self.bridge.devices.connect(self.apply_devices)
+        self.bridge.sending.connect(self.on_sending)
+        self.bridge.result.connect(self.handle_result)
+        self.bridge.send_done.connect(self.handle_send_done)
+        self.bridge.zipped.connect(self.handle_zipped)
+        self.bridge.opened.connect(self.on_opened)
 
-        style = ttk.Style(self.root)
-        if "vista" in style.theme_names():
-            style.theme_use("vista")
-        self.bg = style.lookup("TFrame", "background") or "#F0F0F0"
-        self.root.configure(bg=self.bg)
-        self.font = tkfont.nametofont("TkDefaultFont")
-        self.bold = self.font.copy()
-        self.bold.configure(weight="bold")
-        self.title_font = self.font.copy()
-        self.title_font.configure(weight="bold", size=self.font.cget("size") + 1)
+        self.icon = make_icon()
+        qapp.setWindowIcon(self.icon)
+        self.win = Window(self)
+        self.win.setWindowTitle(APP_NAME)
+        self.win.setMinimumSize(600, 460)
+        self.restore_geometry()
 
+        self.title_font = QFont(qapp.font())
+        self.title_font.setBold(True)
+        self.title_font.setPointSizeF(self.title_font.pointSizeF() + 1)
+        self.bold = QFont(qapp.font())
+        self.bold.setBold(True)
+
+        layout = QVBoxLayout(self.win)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.stack = QStackedWidget()
+        layout.addWidget(self.stack)
         self.build_main()
-        self.show_main()
+        self.stack.addWidget(self.main)
 
-        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-        self.root.bind("<Control-v>", self.on_paste)
-        self.root.bind("<Control-V>", self.on_paste)
-        self.root.bind("<Control-Return>", lambda e: self.start_send())
-        self.root.bind("<Control-o>", lambda e: self.upload_files())
-        self.root.bind("<FocusIn>", self.on_focus)
+        def shortcut(keys, handler):
+            # Text boxes keep their own Ctrl+V: Qt lets the focused text box claim it first.
+            QShortcut(QKeySequence(keys), self.win).activated.connect(handler)
 
-        self.server = InstanceServer(lambda paths: self.events.put(("open", paths)))
+        shortcut(QKeySequence.StandardKey.Paste, self.on_paste)
+        shortcut("Ctrl+Return", self.on_ctrl_enter)
+        shortcut("Ctrl+Enter", self.on_ctrl_enter)
+        shortcut("Ctrl+O", self.upload_files)
+        shortcut("Escape", self.on_escape)
+        QGuiApplication.styleHints().colorSchemeChanged.connect(lambda *a: QTimer.singleShot(0, self.apply_colors))
 
-        if startup:
-            if self.settings["tray"]:
-                self.root.withdraw()
-            else:
-                self.root.iconify()
+        self.server = InstanceServer(self.bridge.opened.emit)
+
         if initial_paths:
             self.add_paths(initial_paths)
 
         self.refresh_devices()
-        self.root.after(50, self.process_events)
-        self.root.after(350, self.animate)
-        self.root.after(10000, self.periodic_refresh)
+        self.anim_timer = QTimer()
+        self.anim_timer.timeout.connect(self.animate)
+        self.anim_timer.start(350)
+        self.refresh_timer = QTimer()
+        self.refresh_timer.timeout.connect(self.periodic_refresh)
+        self.refresh_timer.start(10000)
         self.update_send_button()
-        # Put the window on screen now, then load everything it doesn't need yet.
-        if not startup:
-            self.root.update()
-        self.root.after(1, self.finish_startup)
+
+        self.startup = startup
+        if startup:
+            if not self.settings["tray"]:
+                self.win.showMinimized()
+        else:
+            self.win.show()
+        # The window is on screen now; load what it doesn't need yet.
+        QTimer.singleShot(0, self.finish_startup)
 
     def finish_startup(self):
-        if TkinterDnD:
-            try:
-                TkinterDnD._require(self.root)
-                self.root.drop_target_register(DND_FILES, DND_TEXT)
-                self.root.dnd_bind("<<DropEnter>>", self.on_drag_enter)
-                self.root.dnd_bind("<<DropPosition>>", lambda e: e.action)
-                self.root.dnd_bind("<<DropLeave>>", self.on_drag_leave)
-                self.root.dnd_bind("<<Drop>>", self.on_drop)
-            except (RuntimeError, tk.TclError):
-                pass  # drag and drop unavailable; everything else still works
         if self.settings["tray"]:
             self.ensure_tray()
+            if self.startup and self.tray is None:  # no tray to hide in: start minimized instead
+                self.win.showMinimized()
 
         def background():
-            # Remove temp folders left by earlier runs, then warm up Pillow for the first paste.
+            # Remove temp folders left by earlier runs.
             try:
                 for old in os.listdir(TEMP_ROOT):
                     if os.path.join(TEMP_ROOT, old) != self.temp_dir:
                         shutil.rmtree(os.path.join(TEMP_ROOT, old), ignore_errors=True)
             except OSError:
                 pass
-            try:
-                import PIL.Image, PIL.ImageGrab, PIL.ImageOps, PIL.ImageTk  # noqa: F401
-            except ImportError:
-                pass
 
         threading.Thread(target=background, daemon=True).start()
+
+    # ------------------------------------------------------------------ colors
+
+    def set_label_color(self, label, kind):
+        self.label_kinds[label] = kind
+        pal = label.palette()
+        pal.setColor(QPalette.ColorRole.WindowText, color_for(kind))
+        label.setPalette(pal)
+
+    def apply_colors(self):
+        for label, kind in list(self.label_kinds.items()):
+            try:
+                self.set_label_color(label, kind)
+            except RuntimeError:  # label was deleted
+                del self.label_kinds[label]
+        for it in self.items:
+            if it.row is not None:
+                it.row.setForeground(COL_X, color_for("muted"))
+                it.row.setForeground(COL_STATUS, color_for(it.status_kind))
+        self.tree.viewport().update()
 
     # ------------------------------------------------------------------ layout: main view
 
     def build_main(self):
-        s = self.scale
-        m = self.main = ttk.Frame(self.root, padding=(int(14 * s), int(12 * s), int(14 * s), int(12 * s)))
-        m.columnconfigure(0, weight=1)
-        m.rowconfigure(3, weight=1)
+        m = self.main = QWidget()
+        v = QVBoxLayout(m)
+        v.setContentsMargins(14, 12, 14, 12)
+        v.setSpacing(0)
 
-        top = ttk.Frame(m)
-        top.grid(row=0, column=0, sticky="ew")
-        ttk.Label(top, text="Send to", font=self.title_font).pack(side="left")
-        self.btn_deselect = ttk.Button(top, text="Deselect all", command=self.deselect_all)
-        self.btn_deselect.pack(side="right")
-        self.btn_select = ttk.Button(top, text="Select all", command=self.select_all)
-        self.btn_select.pack(side="right", padx=(0, int(6 * s)))
+        top = QHBoxLayout()
+        title = QLabel("Send to")
+        title.setFont(self.title_font)
+        top.addWidget(title)
+        top.addStretch(1)
+        self.btn_select = QPushButton("Select all")
+        self.btn_select.clicked.connect(self.select_all)
+        top.addWidget(self.btn_select)
+        self.btn_deselect = QPushButton("Deselect all")
+        self.btn_deselect.clicked.connect(self.deselect_all)
+        top.addWidget(self.btn_deselect)
+        v.addLayout(top)
 
-        self.dev_frame = ttk.Frame(m)
-        self.dev_frame.grid(row=1, column=0, sticky="ew", pady=(int(6 * s), 0))
-        self.dev_frame.bind("<Configure>", lambda e: self.layout_devices())
-        self.dev_msg = ttk.Label(self.dev_frame, text="Looking for devices...", foreground=MUTED)
+        self.dev_grid = DeviceGrid()
+        self.dev_msg = self.dev_grid.msg
+        self.dev_grid.show_message("Looking for devices...")
+        self.set_label_color(self.dev_msg, "muted")
+        v.addSpacing(6)
+        v.addWidget(self.dev_grid)
 
         # Hint line with bold keywords.
-        self.hint = tk.Text(m, height=1, wrap="word", borderwidth=0, highlightthickness=0, bg=self.bg,
-                            font=self.font, cursor="arrow", takefocus=0, exportselection=False)
-        self.hint.tag_configure("b", font=self.bold)
-        for text, tag in (("Ctrl+V", "b"), (", ", ""), ("Upload", "b"), (", ", ""), ("Drag and drop", "b"),
-                          (", or ", ""), ("Directly enter", "b"),
-                          (" your images, text, files, folders, and more!", "")):
-            self.hint.insert("end", text, tag)
-        self.hint.configure(state="disabled")
-        for seq in ("<Button-1>", "<B1-Motion>", "<Double-Button-1>"):
-            self.hint.bind(seq, lambda e: "break")
-        self.hint.bind("<Configure>", self.fit_hint)
-        self.hint.grid(row=2, column=0, sticky="ew", pady=(int(12 * s), int(6 * s)))
+        hint = QLabel("<b>Ctrl+V</b>, <b>Upload</b>, <b>Drag and drop</b>, or <b>Directly enter</b>"
+                      " your images, text, files, folders, and more!")
+        hint.setTextFormat(Qt.TextFormat.RichText)
+        hint.setWordWrap(True)
+        v.addSpacing(12)
+        v.addWidget(hint)
+        v.addSpacing(6)
 
-        # The list, which is also the drop zone.
-        self.list_box = tk.Frame(m, bg=LIST_BG, highlightthickness=1, highlightbackground=BORDER,
-                                 highlightcolor=BORDER)
-        self.list_box.grid(row=3, column=0, sticky="nsew")
-        self.list_box.columnconfigure(0, weight=1)
-        self.list_box.rowconfigure(2, weight=1)
-        self.header = tk.Frame(self.list_box, bg=HEADER_BG)
-        self.header.grid(row=0, column=0, sticky="ew")
-        tk.Frame(self.list_box, bg=BORDER, height=1).grid(row=1, column=0, columnspan=2, sticky="ew")
-        self.header_fill = tk.Frame(self.list_box, bg=HEADER_BG)
-        self.header_fill.grid(row=0, column=1, sticky="nsew")
-        self.canvas = tk.Canvas(self.list_box, bg=LIST_BG, highlightthickness=0, borderwidth=0)
-        self.canvas.grid(row=2, column=0, sticky="nsew")
-        self.scrollbar = ttk.Scrollbar(self.list_box, orient="vertical", command=self.canvas.yview)
-        self.scrollbar.grid(row=2, column=1, sticky="ns")
-        self.canvas.configure(yscrollcommand=self.scrollbar.set)
-        self.inner = tk.Frame(self.canvas, bg=LIST_BG)
-        self.inner_window = self.canvas.create_window(0, 0, window=self.inner, anchor="nw")
-        self.placeholder = self.canvas.create_text(0, 0, text="Drop files, folders, or text here",
-                                                   fill=MUTED, font=self.font)
-        self.canvas.bind("<Configure>", self.on_canvas_resize)
-        self.inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox(self.inner_window)))
-        self.root.bind_all("<MouseWheel>", self.on_wheel)
-        self.build_header()
+        # The list, which is also where drops are shown.
+        self.tree = FileList(self)
+        self.apply_preview_columns()
+        v.addWidget(self.tree, 1)
 
         # Inline text entry (hidden until "Enter text").
-        self.text_frame = ttk.Frame(m)
-        self.text_frame.columnconfigure(0, weight=1)
-        ttk.Label(self.text_frame, text="Text to send (arrives as a .txt file)").grid(row=0, column=0, sticky="w")
-        self.text_box = tk.Text(self.text_frame, height=5, wrap="word", font=self.font, relief="solid",
-                                borderwidth=1, highlightthickness=0, undo=True)
-        self.text_box.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(int(4 * s), int(6 * s)))
-        self.text_box.bind("<Control-Return>", lambda e: (self.add_entered_text(), "break")[1])
-        self.text_box.bind("<Escape>", lambda e: self.hide_text_box())
-        tb = ttk.Frame(self.text_frame)
-        tb.grid(row=2, column=0, sticky="e")
-        ttk.Button(tb, text="Cancel", command=self.hide_text_box).pack(side="right")
-        ttk.Button(tb, text="Add", command=self.add_entered_text).pack(side="right", padx=(0, int(6 * s)))
+        self.text_frame = QWidget()
+        tg = QGridLayout(self.text_frame)
+        tg.setContentsMargins(0, 8, 0, 0)
+        tg.addWidget(QLabel("Text to send (arrives as a .txt file)"), 0, 0)
+        self.text_box = QPlainTextEdit()
+        self.text_box.setFixedHeight(self.text_box.fontMetrics().lineSpacing() * 5 + 12)
+        tg.addWidget(self.text_box, 1, 0)
+        tb = QHBoxLayout()
+        tb.addStretch(1)
+        add = QPushButton("Add")
+        add.clicked.connect(self.add_entered_text)
+        tb.addWidget(add)
+        cancel = QPushButton("Cancel")
+        cancel.clicked.connect(self.hide_text_box)
+        tb.addWidget(cancel)
+        tg.addLayout(tb, 2, 0)
+        self.text_frame.hide()
+        v.addWidget(self.text_frame)
 
-        self.notice = ttk.Label(m, text="", foreground=MUTED)
-        self.notice.grid(row=5, column=0, sticky="ew", pady=(int(6 * s), 0))
-        self.notice.bind("<Configure>", lambda e: self.notice.configure(wraplength=max(100, e.width)))
+        self.notice = QLabel("")
+        self.notice.setWordWrap(True)
+        self.set_label_color(self.notice, "muted")
+        v.addSpacing(6)
+        v.addWidget(self.notice)
 
-        bar = ttk.Frame(m)
-        bar.grid(row=6, column=0, sticky="ew", pady=(int(8 * s), 0))
-        ttk.Button(bar, text="Settings", command=self.show_settings).pack(side="left")
-        self.btn_send = ttk.Button(bar, text="Send", command=self.start_send, default="active")
-        self.btn_send.pack(side="right")
-        self.btn_clear = ttk.Button(bar, text="Clear", command=self.clear_list)
-        self.btn_clear.pack(side="right", padx=(0, int(6 * s)))
-        ttk.Button(bar, text="Enter text", command=self.show_text_box).pack(side="right", padx=(0, int(6 * s)))
-        self.btn_upload = ttk.Button(bar, text="Upload", command=self.show_upload_menu)
-        self.btn_upload.pack(side="right", padx=(0, int(6 * s)))
-        self.upload_menu = tk.Menu(self.root, tearoff=0)
-        self.upload_menu.add_command(label="Files...", command=self.upload_files)
-        self.upload_menu.add_command(label="Folder...", command=self.upload_folder)
-
-    def column_setup(self, frame):
-        s = self.scale
-        frame.grid_columnconfigure(0, minsize=int(30 * s))
-        thumb = self.preview_px() + int(8 * s) if self.settings["previews"] else 0
-        frame.grid_columnconfigure(1, minsize=thumb)
-        frame.grid_columnconfigure(2, weight=1)
-        frame.grid_columnconfigure(3, minsize=int(64 * s))
-        frame.grid_columnconfigure(4, minsize=int(78 * s))
-        frame.grid_columnconfigure(5, minsize=int(250 * s))
-
-    def build_header(self):
-        for w in self.header.winfo_children():
-            w.destroy()
-        self.column_setup(self.header)
-        pad = int(4 * self.scale)
-        for col, text in ((2, "Name"), (3, "Type"), (4, "Size"), (5, "Status")):
-            tk.Label(self.header, text=text, bg=HEADER_BG, fg=MUTED, anchor="w", font=self.font).grid(
-                row=0, column=col, sticky="w", pady=pad)
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        settings = QPushButton("Settings")
+        settings.clicked.connect(self.show_settings)
+        bar.addWidget(settings)
+        bar.addStretch(1)
+        self.btn_upload = QPushButton("Upload")
+        self.upload_menu = QMenu(self.btn_upload)
+        self.upload_menu.addAction("Files...", self.upload_files)
+        self.upload_menu.addAction("Folder...", self.upload_folder)
+        self.btn_upload.setMenu(self.upload_menu)
+        bar.addWidget(self.btn_upload)
+        enter = QPushButton("Enter text")
+        enter.clicked.connect(self.show_text_box)
+        bar.addWidget(enter)
+        self.btn_clear = QPushButton("Clear")
+        self.btn_clear.clicked.connect(self.clear_list)
+        bar.addWidget(self.btn_clear)
+        self.btn_send = QPushButton("Send")
+        self.btn_send.setDefault(True)
+        self.btn_send.clicked.connect(self.start_send)
+        bar.addWidget(self.btn_send)
+        v.addSpacing(8)
+        v.addLayout(bar)
 
     def preview_px(self):
-        return int(PREVIEW_SIZES[self.settings["preview_size"]] * self.scale)
+        return PREVIEW_SIZES[self.settings["preview_size"]]
 
-    def fit_hint(self, event=None):
-        try:
-            lines = self.hint.count("1.0", "end", "displaylines")
-            lines = lines[0] if isinstance(lines, tuple) else lines
-        except tk.TclError:
-            return
-        lines = max(1, int(lines or 1))
-        if int(self.hint.cget("height")) != lines:
-            self.hint.configure(height=lines)
+    def apply_preview_columns(self):
+        on = self.settings["previews"]
+        self.tree.setColumnHidden(COL_PREVIEW, not on)
+        if on:
+            px = self.preview_px()
+            self.tree.setIconSize(QSize(px, px))
+            self.tree.header().resizeSection(COL_PREVIEW, px + 8)
 
-    def on_canvas_resize(self, event):
-        self.canvas.itemconfigure(self.inner_window, width=event.width)
-        self.canvas.coords(self.placeholder, event.width / 2, event.height / 2)
-
-    def on_wheel(self, event):
-        w = self.root.winfo_containing(event.x_root, event.y_root)
-        while w is not None and w is not self.list_box:
-            w = w.master
-        if w is not None and self.inner.winfo_height() > self.canvas.winfo_height():
-            self.canvas.yview_scroll(int(-event.delta / 120), "units")
+    def main_showing(self):
+        return self.stack.currentWidget() is self.main
 
     # ------------------------------------------------------------------ layout: settings view
 
     def build_settings(self):
-        s = self.scale
-        f = self.settings_view = ttk.Frame(self.root, padding=(int(14 * s), int(12 * s), int(14 * s), int(12 * s)))
-        top = ttk.Frame(f)
-        top.pack(fill="x")
-        ttk.Button(top, text="Back", command=self.show_main).pack(side="left")
-        ttk.Label(top, text="Settings", font=self.title_font).pack(side="left", padx=(int(12 * s), 0))
+        page = self.settings_view = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(14, 12, 14, 12)
+        top = QHBoxLayout()
+        back = QPushButton("Back")
+        back.clicked.connect(self.show_main)
+        top.addWidget(back)
+        top.addSpacing(12)
+        title = QLabel("Settings")
+        title.setFont(self.title_font)
+        top.addWidget(title)
+        top.addStretch(1)
+        outer.addLayout(top)
 
-        self.v_previews = tk.BooleanVar(value=self.settings["previews"])
-        self.v_size = tk.StringVar(value=self.settings["preview_size"])
-        self.v_clear = tk.BooleanVar(value=self.settings["clear_after_send"])
-        self.v_zip = tk.BooleanVar(value=self.settings["zip_folders"])
-        self.v_image_name = tk.StringVar(value=self.settings["image_name"])
-        self.v_text_name = tk.StringVar(value=self.settings["text_name"])
-        self.v_startup = tk.BooleanVar(value=self.settings["start_with_windows"])
-        self.v_tray = tk.BooleanVar(value=self.settings["tray"])
-        self.v_sendto = tk.BooleanVar(value=self.settings["send_to_menu"])
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.viewport().setAutoFillBackground(False)
+        body = QWidget()
+        body.setAutoFillBackground(False)
+        f = QVBoxLayout(body)
+        f.setContentsMargins(0, 0, 0, 0)
+        f.setSpacing(2)
+        scroll.setWidget(body)
+        outer.addWidget(scroll, 1)
 
-        def section(title):
-            ttk.Separator(f).pack(fill="x", pady=(int(14 * s), int(8 * s)))
-            ttk.Label(f, text=title, font=self.bold).pack(anchor="w", pady=(0, int(4 * s)))
+        def section(text):
+            f.addSpacing(12)
+            line = QFrame()
+            line.setFrameShape(QFrame.Shape.HLine)
+            line.setFrameShadow(QFrame.Shadow.Sunken)
+            f.addWidget(line)
+            f.addSpacing(6)
+            label = QLabel(text)
+            label.setFont(self.bold)
+            f.addWidget(label)
+            f.addSpacing(2)
 
-        indent = int(22 * s)
+        def check(text, value, handler):
+            cb = QCheckBox(text)
+            cb.setChecked(value)
+            cb.clicked.connect(handler)
+            f.addWidget(cb)
+            return cb
+
         section("List")
-        ttk.Checkbutton(f, text="Show image previews", variable=self.v_previews,
-                        command=self.on_previews_changed).pack(anchor="w")
-        sizes = ttk.Frame(f)
-        sizes.pack(anchor="w", padx=(indent, 0), pady=(int(2 * s), 0))
-        ttk.Label(sizes, text="Preview size:").pack(side="left", padx=(0, int(8 * s)))
-        self.size_buttons = []
+        self.cb_previews = check("Show image previews", self.settings["previews"], self.on_previews_changed)
+        sizes = QHBoxLayout()
+        sizes.setContentsMargins(22, 0, 0, 0)
+        sizes.addWidget(QLabel("Preview size:"))
+        sizes.addSpacing(8)
+        self.size_group = QButtonGroup(page)
+        self.size_buttons = {}
         for key, label in (("small", "Small"), ("medium", "Medium"), ("large", "Large")):
-            b = ttk.Radiobutton(sizes, text=label, value=key, variable=self.v_size, command=self.on_previews_changed)
-            b.pack(side="left", padx=(0, int(10 * s)))
-            self.size_buttons.append(b)
-        ttk.Checkbutton(f, text="Clear the list after sending", variable=self.v_clear,
-                        command=lambda: self.set_setting("clear_after_send", self.v_clear.get())).pack(anchor="w", pady=(int(4 * s), 0))
+            rb = QRadioButton(label)
+            rb.setChecked(self.settings["preview_size"] == key)
+            self.size_group.addButton(rb)
+            self.size_buttons[key] = rb
+            sizes.addWidget(rb)
+            sizes.addSpacing(10)
+        sizes.addStretch(1)
+        self.size_group.buttonClicked.connect(lambda b: self.on_previews_changed())
+        f.addLayout(sizes)
+        f.addSpacing(2)
+        check("Clear the list after sending", self.settings["clear_after_send"],
+              lambda on: self.set_setting("clear_after_send", on))
 
         section("Folders")
-        ttk.Checkbutton(f, text="Zip folders automatically so they can be sent", variable=self.v_zip,
-                        command=lambda: self.set_setting("zip_folders", self.v_zip.get())).pack(anchor="w")
+        check("Zip folders automatically so they can be sent", self.settings["zip_folders"],
+              lambda on: self.set_setting("zip_folders", on))
 
         section("Names for pasted items")
-        names = ttk.Frame(f)
-        names.pack(fill="x")
-        names.columnconfigure(1, weight=1)
-        ttk.Label(names, text="Images:").grid(row=0, column=0, sticky="w", padx=(0, int(8 * s)))
-        ttk.Entry(names, textvariable=self.v_image_name).grid(row=0, column=1, sticky="ew")
-        ttk.Label(names, text=".png", foreground=MUTED).grid(row=0, column=2, sticky="w", padx=(int(4 * s), 0))
-        ttk.Label(names, text="Text:").grid(row=1, column=0, sticky="w", padx=(0, int(8 * s)), pady=(int(4 * s), 0))
-        ttk.Entry(names, textvariable=self.v_text_name).grid(row=1, column=1, sticky="ew", pady=(int(4 * s), 0))
-        ttk.Label(names, text=".txt", foreground=MUTED).grid(row=1, column=2, sticky="w", padx=(int(4 * s), 0), pady=(int(4 * s), 0))
-        ttk.Label(f, text="{date} and {time} are replaced with the current date and time.",
-                  foreground=MUTED).pack(anchor="w", pady=(int(4 * s), 0))
-        self.v_image_name.trace_add("write", lambda *a: self.set_setting("image_name", self.v_image_name.get()))
-        self.v_text_name.trace_add("write", lambda *a: self.set_setting("text_name", self.v_text_name.get()))
+        names = QGridLayout()
+        names.setColumnStretch(1, 1)
+        names.setHorizontalSpacing(8)
+        for row, (label, key, ext) in enumerate((("Images:", "image_name", ".png"), ("Text:", "text_name", ".txt"))):
+            names.addWidget(QLabel(label), row, 0)
+            entry = QLineEdit(self.settings[key])
+            entry.textEdited.connect(lambda text, k=key: self.set_setting(k, text))
+            names.addWidget(entry, row, 1)
+            suffix = QLabel(ext)
+            self.set_label_color(suffix, "muted")
+            names.addWidget(suffix, row, 2)
+        f.addLayout(names)
+        f.addSpacing(2)
+        note = QLabel("{date} and {time} are replaced with the current date and time.")
+        self.set_label_color(note, "muted")
+        f.addWidget(note)
 
         section("Windows")
-        ttk.Checkbutton(f, text="Start with Windows", variable=self.v_startup,
-                        command=self.on_startup_changed).pack(anchor="w")
-        ttk.Checkbutton(f, text="Minimize to the tray when closed", variable=self.v_tray,
-                        command=self.on_tray_changed).pack(anchor="w", pady=(int(2 * s), 0))
-        ttk.Checkbutton(f, text='Add to the Explorer "Send to" menu', variable=self.v_sendto,
-                        command=self.on_sendto_changed).pack(anchor="w", pady=(int(2 * s), 0))
+        self.cb_startup = check("Start with Windows", self.settings["start_with_windows"], self.on_startup_changed)
+        self.cb_tray = check("Minimize to the tray when closed", self.settings["tray"], self.on_tray_changed)
+        self.cb_sendto = check('Add to the Explorer "Send to" menu', self.settings["send_to_menu"],
+                               self.on_sendto_changed)
 
-        ttk.Separator(f).pack(fill="x", pady=(int(14 * s), int(8 * s)))
-        where = self.tailscale or "not found"
-        ttk.Label(f, text=f"Tailscale: {where}", foreground=MUTED).pack(anchor="w")
-        self.settings_notice = ttk.Label(f, text="", foreground=RED)
-        self.settings_notice.pack(anchor="w", pady=(int(6 * s), 0))
+        f.addSpacing(12)
+        line = QFrame()
+        line.setFrameShape(QFrame.Shape.HLine)
+        line.setFrameShadow(QFrame.Shadow.Sunken)
+        f.addWidget(line)
+        f.addSpacing(6)
+        where = QLabel(f"Tailscale: {self.tailscale or 'not found'}")
+        where.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.set_label_color(where, "muted")
+        f.addWidget(where)
+        self.settings_notice = QLabel("")
+        self.settings_notice.setWordWrap(True)
+        self.set_label_color(self.settings_notice, "red")
+        f.addSpacing(6)
+        f.addWidget(self.settings_notice)
+        f.addStretch(1)
         self.update_size_buttons()
+        self.stack.addWidget(page)
 
     def show_main(self):
-        if self.settings_view is not None:
-            self.settings_view.pack_forget()
-        self.main.pack(fill="both", expand=True)
+        self.stack.setCurrentWidget(self.main)
 
     def show_settings(self):
         if self.settings_view is None:
             self.build_settings()
         self.hide_text_box()
-        self.main.pack_forget()
-        self.settings_notice.configure(text="")
-        self.settings_view.pack(fill="both", expand=True)
+        self.settings_notice.setText("")
+        self.stack.setCurrentWidget(self.settings_view)
 
     def set_setting(self, key, value):
         self.settings[key] = value
         save_settings(self.settings)
 
     def update_size_buttons(self):
-        state = "!disabled" if self.v_previews.get() else "disabled"
-        for b in self.size_buttons:
-            b.state([state])
+        for rb in self.size_buttons.values():
+            rb.setEnabled(self.cb_previews.isChecked())
 
-    def on_previews_changed(self):
-        self.settings["previews"] = self.v_previews.get()
-        self.settings["preview_size"] = self.v_size.get()
+    def on_previews_changed(self, *args):
+        self.settings["previews"] = self.cb_previews.isChecked()
+        self.settings["preview_size"] = next(k for k, rb in self.size_buttons.items() if rb.isChecked())
         save_settings(self.settings)
         self.update_size_buttons()
-        self.build_header()
+        self.apply_preview_columns()
         self.rebuild_rows()
 
-    def on_startup_changed(self):
-        want = self.v_startup.get()
+    def on_startup_changed(self, want):
         try:
             set_start_with_windows(want)
             self.set_setting("start_with_windows", want)
         except OSError as e:
-            self.v_startup.set(not want)
-            self.settings_notice.configure(text=f"Could not change the startup setting: {e}")
+            self.cb_startup.setChecked(not want)
+            self.settings_notice.setText(f"Could not change the startup setting: {e}")
 
-    def on_tray_changed(self):
-        want = self.v_tray.get()
+    def on_tray_changed(self, want):
         self.set_setting("tray", want)
         if want:
             self.ensure_tray()
         else:
             self.stop_tray()
 
-    def on_sendto_changed(self):
-        want = self.v_sendto.get()
+    def on_sendto_changed(self, want):
         try:
             set_send_to_menu(want)
             self.set_setting("send_to_menu", want)
-        except (OSError, subprocess.SubprocessError) as e:
-            self.v_sendto.set(not want)
-            self.settings_notice.configure(text=f'Could not change the "Send to" menu: {e}')
+        except OSError as e:
+            self.cb_sendto.setChecked(not want)
+            self.settings_notice.setText(f'Could not change the "Send to" menu: {e}')
 
     # ------------------------------------------------------------------ devices
 
@@ -843,16 +1071,15 @@ class App:
 
         def work():
             devices, err = load_devices(self.tailscale)
-            self.events.put(("devices", devices, err))
+            self.bridge.devices.emit(devices, err)
 
         threading.Thread(target=work, daemon=True).start()
 
     def periodic_refresh(self):
-        if self.root.state() != "withdrawn":
+        if self.win.isVisible():
             self.refresh_devices()
-        self.root.after(10000, self.periodic_refresh)
 
-    def on_focus(self, event):
+    def on_focus(self):
         if time.time() - self.last_refresh > 3:
             self.refresh_devices()
 
@@ -864,47 +1091,25 @@ class App:
         if key == self.device_key:
             return
         self.device_key = key
-        for w in self.dev_frame.winfo_children():
-            if w is not self.dev_msg:
-                w.destroy()
-        self.device_vars = {}
-        self.device_checks = []
+        self.device_checks = {}
         if err or not self.devices:
-            self.dev_msg.configure(
-                text=err or "No other devices on your tailnet can receive files. Taildrop may be turned off for your tailnet.",
-                foreground=RED if err else MUTED)
+            self.dev_grid.show_message(
+                err or "No other devices on your tailnet can receive files. Taildrop may be turned off for your tailnet.")
+            self.set_label_color(self.dev_msg, "red" if err else "muted")
         else:
+            checks = []
             for d in self.devices:
-                var = tk.BooleanVar(value=d["online"] and d["name"] in self.selected)
-                text = d["name"] if d["online"] else f"{d['name']} (offline)"
-                cb = ttk.Checkbutton(self.dev_frame, text=text, variable=var,
-                                     command=lambda n=d["name"], v=var: self.on_device_toggled(n, v))
-                if not d["online"]:
-                    cb.state(["disabled"])
-                self.device_vars[d["name"]] = var
-                self.device_checks.append(cb)
-        self.layout_devices()
+                cb = QCheckBox(d["name"] if d["online"] else f"{d['name']} (offline)")
+                cb.setChecked(d["online"] and d["name"] in self.selected)
+                cb.setEnabled(d["online"])
+                cb.clicked.connect(lambda on, n=d["name"]: self.on_device_toggled(n, on))
+                self.device_checks[d["name"]] = cb
+                checks.append(cb)
+            self.dev_grid.set_checks(checks)
         self.update_send_button()
 
-    def layout_devices(self):
-        for w in self.dev_frame.grid_slaves():
-            w.grid_forget()
-        if not self.device_vars:
-            self.dev_msg.grid(row=0, column=0, sticky="w")
-            self.dev_msg.configure(wraplength=max(200, self.dev_frame.winfo_width()))
-            return
-        width = max(1, self.dev_frame.winfo_width())
-        cell = int(190 * self.scale)
-        widest = max(cb.winfo_reqwidth() for cb in self.device_checks) + int(16 * self.scale)
-        cell = max(cell, widest)
-        cols = max(1, width // cell)
-        for i, cb in enumerate(self.device_checks):
-            cb.grid(row=i // cols, column=i % cols, sticky="w", padx=(0, int(12 * self.scale)), pady=int(1 * self.scale))
-        for c in range(cols):
-            self.dev_frame.grid_columnconfigure(c, minsize=cell, weight=0)
-
-    def on_device_toggled(self, name, var):
-        if var.get():
+    def on_device_toggled(self, name, on):
+        if on:
             self.selected.add(name)
         else:
             self.selected.discard(name)
@@ -914,13 +1119,13 @@ class App:
         for d in self.devices:
             if d["online"]:
                 self.selected.add(d["name"])
-                self.device_vars[d["name"]].set(True)
+                self.device_checks[d["name"]].setChecked(True)
         self.save_selection()
 
     def deselect_all(self):
         self.selected.clear()
-        for var in self.device_vars.values():
-            var.set(False)
+        for cb in self.device_checks.values():
+            cb.setChecked(False)
         self.save_selection()
 
     def save_selection(self):
@@ -946,7 +1151,7 @@ class App:
                 continue
             if os.path.isdir(p):
                 if not self.settings["zip_folders"]:
-                    self.set_notice('Folders can\'t be sent as they are. Turn on "Zip folders" in Settings to send them.', RED)
+                    self.set_notice('Folders can\'t be sent as they are. Turn on "Zip folders" in Settings to send them.', "red")
                     continue
                 self.add_folder(p)
             elif os.path.isfile(p):
@@ -968,7 +1173,7 @@ class App:
         item = Item(None, base + ".zip", None, temp=True, source=folder)
         item.state = "zipping"
         self.add_item(item)
-        self.set_status(item, "Zipping", MUTED, animate=True)
+        self.set_status(item, "Zipping", "muted", animate=True)
         dest = unique_path(self.temp_dir, base + ".zip")
 
         def work():
@@ -983,13 +1188,13 @@ class App:
                         for name in filenames:
                             full = os.path.join(dirpath, name)
                             z.write(full, os.path.join(rel_dir, name))
-                self.events.put(("zipped", item.id, dest, os.path.getsize(dest), None))
+                self.bridge.zipped.emit(item.id, dest, os.path.getsize(dest), None)
             except Exception as e:  # report any zip failure on the row
                 try:
                     os.remove(dest)
                 except OSError:
                     pass
-                self.events.put(("zipped", item.id, None, None, str(e)))
+                self.bridge.zipped.emit(item.id, None, None, str(e))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -1003,9 +1208,11 @@ class App:
     def add_image(self, image):
         name = fill_pattern(self.settings["image_name"], DEFAULT_IMAGE_NAME) + ".png"
         path = unique_path(self.temp_dir, name)
-        if image.mode not in ("RGB", "RGBA", "L", "LA", "P"):
-            image = image.convert("RGBA")
-        image.save(path, "PNG")
+        buf = QBuffer()
+        buf.open(QIODevice.OpenModeFlag.WriteOnly)
+        image.save(buf, "PNG")
+        with open(path, "wb") as f:  # written by Python so a failure raises a normal OSError
+            f.write(bytes(buf.data()))
         self.add_item(Item(path, os.path.basename(path), os.path.getsize(path), temp=True))
 
     def add_item(self, item):
@@ -1014,199 +1221,184 @@ class App:
         self.update_placeholder()
         self.update_send_button()
 
-    def on_paste(self, event):
-        if isinstance(event.widget, (tk.Text, tk.Entry, ttk.Entry)) or not self.main.winfo_ismapped():
+    def on_paste(self):
+        if not self.main_showing() or isinstance(QApplication.focusWidget(), (QLineEdit, QPlainTextEdit)):
             return
-        from PIL import Image, ImageGrab
-        try:
-            data = ImageGrab.grabclipboard()
-        except Exception:
-            data = None
-        if isinstance(data, list):
-            if not self.add_paths([p for p in data if isinstance(p, str)]):
-                if not self.notice.cget("text"):
+        md = QApplication.clipboard().mimeData()
+        if md is None:
+            self.set_notice("The clipboard has nothing that can be sent.")
+            return
+        files = [u.toLocalFile() for u in md.urls() if u.isLocalFile()] if md.hasUrls() else []
+        if files:
+            if not self.add_paths(files):
+                if not self.notice.text():
                     self.set_notice("Nothing new to add from the clipboard.")
             else:
                 self.set_notice("")
-            return "break"
-        try:
-            text = self.root.clipboard_get()
-        except tk.TclError:
-            text = ""
-        is_image = isinstance(data, Image.Image)
+            return
+        text = md.text() if md.hasText() else ""
+        image = md.imageData() if md.hasImage() else None
+        if isinstance(image, QPixmap):
+            image = image.toImage()
+        is_image = isinstance(image, QImage) and not image.isNull()
         # Office apps put a picture of the selection next to the text. Prefer the text there.
-        office_text = bool(text.strip()) and clipboard_has_format("Rich Text Format")
+        office_text = bool(text.strip()) and any("Rich Text Format" in fmt for fmt in md.formats())
         try:
             if is_image and not office_text:
-                self.add_image(data)
+                self.add_image(image)
             elif text.strip():
                 self.add_text(text)
             elif is_image:
-                self.add_image(data)
+                self.add_image(image)
             else:
                 self.set_notice("The clipboard has nothing that can be sent.")
-                return "break"
+                return
         except OSError as e:
-            self.set_notice(f"Could not add from the clipboard: {e}", RED)
-            return "break"
+            self.set_notice(f"Could not add from the clipboard: {e}", "red")
+            return
         self.set_notice("")
-        return "break"
-
-    def show_upload_menu(self):
-        b = self.btn_upload
-        self.upload_menu.tk_popup(b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
 
     def upload_files(self):
-        paths = filedialog.askopenfilenames(parent=self.root, title="Upload files")
+        paths, _ = QFileDialog.getOpenFileNames(self.win, "Upload files")
         if paths:
             self.set_notice("")
-            self.add_paths(list(paths))
+            self.add_paths(paths)
 
     def upload_folder(self):
-        path = filedialog.askdirectory(parent=self.root, title="Upload folder", mustexist=True)
+        path = QFileDialog.getExistingDirectory(self.win, "Upload folder")
         if path:
             self.set_notice("")
             self.add_paths([path])
 
     def show_text_box(self):
-        self.text_frame.grid(row=4, column=0, sticky="ew", pady=(int(8 * self.scale), 0))
-        self.text_box.focus_set()
+        self.text_frame.show()
+        self.text_box.setFocus()
 
     def hide_text_box(self):
-        self.text_box.delete("1.0", "end")
-        self.text_frame.grid_remove()
+        self.text_box.clear()
+        self.text_frame.hide()
 
     def add_entered_text(self):
-        text = self.text_box.get("1.0", "end-1c")
+        text = self.text_box.toPlainText()
         if not text.strip():
-            self.text_box.focus_set()
+            self.text_box.setFocus()
             return
         try:
             self.add_text(text)
         except OSError as e:
-            self.set_notice(f"Could not add the text: {e}", RED)
+            self.set_notice(f"Could not add the text: {e}", "red")
             return
         self.set_notice("")
         self.hide_text_box()
+
+    def on_ctrl_enter(self):
+        if self.text_frame.isVisible() and self.text_box.hasFocus():
+            self.add_entered_text()
+        else:
+            self.start_send()
+
+    def on_escape(self):
+        if self.text_frame.isVisible() and self.text_box.hasFocus():
+            self.hide_text_box()
 
     # drag and drop
     def set_drop_highlight(self, on):
         if on == self.dragging:
             return
         self.dragging = on
-        bg = DROP_BG if on else LIST_BG
-        self.list_box.configure(highlightbackground=DROP_BORDER if on else BORDER,
-                                highlightcolor=DROP_BORDER if on else BORDER, highlightthickness=2 if on else 1)
-        self.canvas.configure(bg=bg)
-        self.canvas.itemconfigure(self.placeholder, text="Drop to add" if on else "Drop files, folders, or text here",
-                                  fill=DROP_BORDER if on else MUTED)
-
-        def paint(w):
-            if isinstance(w, (tk.Frame, tk.Label)) and w.cget("bg") in (LIST_BG, DROP_BG):
-                w.configure(bg=bg)
-            for c in w.winfo_children():
-                paint(c)
-
-        paint(self.inner)
+        self.tree.dragging = on
+        self.tree.viewport().update()
 
     def on_drag_enter(self, event):
-        if self.main.winfo_ismapped():
-            self.set_drop_highlight(True)
-        return event.action
-
-    def on_drag_leave(self, event):
-        self.set_drop_highlight(False)
-        return event.action
+        md = event.mimeData()
+        if md.hasUrls() or md.hasText():
+            event.setDropAction(Qt.DropAction.CopyAction)  # never Move: Explorer could delete the source
+            event.accept()
+            if self.main_showing():
+                self.set_drop_highlight(True)
+        else:
+            event.ignore()
 
     def on_drop(self, event):
         self.set_drop_highlight(False)
-        if not self.main.winfo_ismapped():
-            return event.action
-        kind = (event.type or "").upper()
+        event.setDropAction(Qt.DropAction.CopyAction)
+        event.accept()
+        if not self.main_showing():
+            return
+        md = event.mimeData()
         self.set_notice("")
-        if "HDROP" in kind or "FILE" in kind:
-            self.add_paths(list(self.root.tk.splitlist(event.data)))
-        elif event.data and str(event.data).strip():
+        files = [u.toLocalFile() for u in md.urls() if u.isLocalFile()] if md.hasUrls() else []
+        if files:
+            self.add_paths(files)
+        elif md.hasText() and md.text().strip():
             try:
-                self.add_text(str(event.data))
+                self.add_text(md.text())
             except OSError as e:
-                self.set_notice(f"Could not add the text: {e}", RED)
-        return event.action
+                self.set_notice(f"Could not add the text: {e}", "red")
 
     # ------------------------------------------------------------------ rows
 
+    def status_display(self, item):
+        return item.status + ("." * (self.tick + 1) if item.animate else "")
+
     def make_row(self, item):
-        s = self.scale
-        pad = int(5 * s)
-        bg = DROP_BG if self.dragging else LIST_BG
-        row = tk.Frame(self.inner, bg=bg)
-        self.column_setup(row)
-        x = tk.Label(row, text="✕", bg=bg, fg=X_FG, cursor="hand2", font=self.font)
-        x.grid(row=0, column=0, pady=pad)
-        x.bind("<Button-1>", lambda e, i=item: self.remove_item(i))
-        x.bind("<Enter>", lambda e: x.configure(fg=RED))
-        x.bind("<Leave>", lambda e: x.configure(fg=X_FG))
-        if self.settings["previews"]:
-            photo = self.thumbnail(item) if item.is_image else None
-            if photo:
-                tk.Label(row, image=photo, bg=bg).grid(row=0, column=1, sticky="w", pady=pad)
-        name = tk.Label(row, text=item.name, bg=bg, anchor="w", width=1, font=self.font)
-        name.grid(row=0, column=2, sticky="ew", pady=pad, padx=(0, int(10 * s)))
-        name.bind("<Configure>", lambda e, lbl=name, i=item: self.elide(lbl, i.name, e.width))
-        tk.Label(row, text=type_label(item.name), bg=bg, anchor="w", font=self.font).grid(row=0, column=3, sticky="w", pady=pad)
-        item.size_label = tk.Label(row, text=format_size(item.size), bg=bg, anchor="w", font=self.font)
-        item.size_label.grid(row=0, column=4, sticky="w", pady=pad)
-        item.status_label = tk.Label(row, text=item.status, bg=bg, fg=item.status_color, anchor="w",
-                                     justify="left", wraplength=int(244 * s), font=self.font)
-        item.status_label.grid(row=0, column=5, sticky="w", pady=pad)
-        tk.Frame(row, bg=SEPARATOR, height=1).grid(row=1, column=0, columnspan=6, sticky="ew")
-        row.pack(fill="x")
+        row = QTreeWidgetItem(["✕", "", item.name, type_label(item.name), format_size(item.size),
+                               self.status_display(item)])
+        row.setData(COL_X, Qt.ItemDataRole.UserRole, item.id)
+        row.setTextAlignment(COL_X, Qt.AlignmentFlag.AlignCenter)
+        row.setForeground(COL_X, color_for("muted"))
+        row.setToolTip(COL_NAME, item.name)
+        row.setForeground(COL_STATUS, color_for(item.status_kind))
+        if self.settings["previews"] and item.is_image:
+            icon = self.thumbnail(item)
+            if icon is not None:
+                row.setIcon(COL_PREVIEW, icon)
+        self.tree.addTopLevelItem(row)
         item.row = row
 
     def rebuild_rows(self):
-        for it in self.items:
-            if it.row:
-                it.row.destroy()
-                it.row = None
+        self.tree.set_hover(None)
+        self.tree.clear()
         for it in self.items:
             self.make_row(it)
 
     def thumbnail(self, item):
         px = self.preview_px()
-        key = (item.id, px)
+        dpr = self.win.devicePixelRatioF()
+        key = (item.id, px, dpr)
         if key not in self.thumbs:
-            from PIL import Image, ImageOps, ImageTk
-            try:
-                with Image.open(item.path) as im:
-                    im.draft("RGB", (px * 2, px * 2))
-                    im = ImageOps.exif_transpose(im)
-                    im.thumbnail((px, px))
-                    self.thumbs[key] = ImageTk.PhotoImage(im.copy())
-            except Exception:
-                self.thumbs[key] = None
+            icon = None
+            if item.path:
+                reader = QImageReader(item.path)
+                reader.setAutoTransform(True)
+                size = reader.size()
+                limit = int(px * dpr)
+                if size.isValid() and (size.width() > limit or size.height() > limit):
+                    reader.setScaledSize(size.scaled(limit, limit, Qt.AspectRatioMode.KeepAspectRatio))
+                img = reader.read()
+                if not img.isNull():
+                    pm = QPixmap.fromImage(img)
+                    pm.setDevicePixelRatio(dpr)
+                    icon = QIcon(pm)
+            self.thumbs[key] = icon
         return self.thumbs[key]
 
-    def elide(self, label, text, width):
-        avail = width - 2
-        if avail <= 0 or self.font.measure(text) <= avail:
-            label.configure(text=text)
-            return
-        stem, ext = os.path.splitext(text)
-        lo, hi = 0, len(stem)
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            if self.font.measure(stem[:mid] + "…" + ext) <= avail:
-                lo = mid
-            else:
-                hi = mid - 1
-        label.configure(text=stem[:lo] + "…" + ext)
-
-    def set_status(self, item, text, color=MUTED, animate=False):
+    def set_status(self, item, text, kind="muted", animate=False):
+        changed = text != item.status
         item.status = text
-        item.status_color = color
+        item.status_kind = kind
         item.animate = animate
-        if item.status_label is not None and item.status_label.winfo_exists():
-            item.status_label.configure(text=text + ("." * (self.tick + 1) if animate else ""), fg=color)
+        if item.row is not None:
+            item.row.setText(COL_STATUS, self.status_display(item))
+            item.row.setForeground(COL_STATUS, color_for(kind))
+            item.row.setToolTip(COL_STATUS, text)
+            if changed:
+                self.tree.relayout()
+
+    def remove_item_by_id(self, item_id):
+        item = next((it for it in self.items if it.id == item_id), None)
+        if item:
+            self.remove_item(item)
 
     def remove_item(self, item, quiet=False):
         if item.id in self.batch_ids:
@@ -1215,8 +1407,10 @@ class App:
             return
         if item in self.items:
             self.items.remove(item)
-        if item.row:
-            item.row.destroy()
+        if item.row is not None:
+            if item.row is self.tree.hover:
+                self.tree.set_hover(None)
+            self.tree.takeTopLevelItem(self.tree.indexOfTopLevelItem(item.row))
             item.row = None
         for key in [k for k in self.thumbs if k[0] == item.id]:
             del self.thumbs[key]
@@ -1228,10 +1422,10 @@ class App:
         for it in list(self.items):
             self.remove_item(it, quiet=True)
         self.set_notice("Items being sent stay until the send finishes." if self.items else "")
-        self.canvas.yview_moveto(0)
+        self.tree.scrollToTop()
 
     def update_placeholder(self):
-        self.canvas.itemconfigure(self.placeholder, state="hidden" if self.items else "normal")
+        self.tree.viewport().update()
 
     # ------------------------------------------------------------------ sending
 
@@ -1248,22 +1442,20 @@ class App:
         if not hasattr(self, "btn_send"):
             return
         if self.sending:
-            self.btn_send.configure(text="Sending" + "." * (self.tick + 1))
-            self.btn_send.state(["disabled"])
-            self.btn_clear.state(["!disabled"])
+            self.btn_send.setText("Sending" + "." * (self.tick + 1))
+            self.btn_send.setEnabled(False)
+            self.btn_clear.setEnabled(True)
             return
         n = len(self.ticked_devices())
-        self.btn_send.configure(text=f"Send to {n} device" + ("" if n == 1 else "s"))
+        self.btn_send.setText(f"Send to {n} device" + ("" if n == 1 else "s"))
         zipping = any(it.state == "zipping" for it in self.items)
-        ok = n > 0 and bool(self.sendable_items()) and not zipping
-        self.btn_send.state(["!disabled" if ok else "disabled"])
-        self.btn_clear.state(["!disabled" if self.items else "disabled"])
-        has_online = any(d["online"] for d in self.devices)
-        self.btn_select.state(["!disabled" if has_online else "disabled"])
-        self.btn_deselect.state(["!disabled" if self.device_vars else "disabled"])
+        self.btn_send.setEnabled(n > 0 and bool(self.sendable_items()) and not zipping)
+        self.btn_clear.setEnabled(bool(self.items))
+        self.btn_select.setEnabled(any(d["online"] for d in self.devices))
+        self.btn_deselect.setEnabled(bool(self.device_checks))
 
     def start_send(self):
-        if self.sending or not self.main.winfo_ismapped():
+        if self.sending or not self.main_showing():
             return
         devices = self.ticked_devices()
         batch = self.sendable_items()
@@ -1273,7 +1465,7 @@ class App:
         self.batch_ids = {it.id for it in batch}
         for it in batch:
             it.state = "queued"
-            self.set_status(it, "Waiting", MUTED)
+            self.set_status(it, "Waiting", "muted")
         self.set_notice("")
         self.update_send_button()
         jobs = [(it.id, it.path) for it in batch]
@@ -1288,7 +1480,7 @@ class App:
                 if fresh is not None and not online.get(dev, False):
                     results[dev] = ("device", "not online" if dev in online else "not found")
                     continue
-                self.events.put(("sending", item_id, dev))
+                self.bridge.sending.emit(item_id, dev)
                 try:
                     r = run_tailscale(self.tailscale, ["file", "cp", path, dev + ":"])
                     results[dev] = None if r.returncode == 0 else send_error(decode(r.stderr) + "\n" + decode(r.stdout))
@@ -1296,8 +1488,14 @@ class App:
                     results[dev] = ("other", "Tailscale could not be started")
                 if results[dev] and results[dev][1] == "not online":
                     online[dev] = False  # skip it for the rest of this batch
-            self.events.put(("result", item_id, devices, results))
-        self.events.put(("send_done", len(jobs), len(devices)))
+            self.bridge.result.emit(item_id, devices, results)
+        self.bridge.send_done.emit(len(jobs), len(devices))
+
+    def on_sending(self, item_id, device):
+        item = next((it for it in self.items if it.id == item_id), None)
+        if item:
+            item.state = "sending"
+            self.set_status(item, f"Sending to {device}", "muted", animate=True)
 
     def result_text(self, devices, results):
         failed = [(d, results[d]) for d in devices if results.get(d)]
@@ -1319,59 +1517,33 @@ class App:
         failure = self.result_text(devices, results)
         if failure:
             item.state = "failed"
-            self.set_status(item, failure, RED)
+            self.set_status(item, failure, "red")
         else:
             item.state = "done"
             if self.settings["clear_after_send"]:
                 self.remove_item(item, quiet=True)
             else:
-                self.set_status(item, "Done", GREEN)
+                self.set_status(item, "Done", "green")
 
     def handle_send_done(self, n_items, n_devices):
         self.sending = False
         self.batch_ids = set()
         if any(it.state == "failed" for it in self.items):
-            self.set_notice("Items that failed are still in the list. Press Send to try them again.", RED)
+            self.set_notice("Items that failed are still in the list. Press Send to try them again.", "red")
         else:
             items = f"{n_items} item" + ("" if n_items == 1 else "s")
             devs = f"{n_devices} device" + ("" if n_devices == 1 else "s")
-            self.set_notice(f"Sent {items} to {devs}.", GREEN)
+            self.set_notice(f"Sent {items} to {devs}.", "green")
         self.update_send_button()
 
     # ------------------------------------------------------------------ events, animation
 
-    def process_events(self):
-        try:
-            while True:
-                ev = self.events.get_nowait()
-                kind = ev[0]
-                if kind == "devices":
-                    self.apply_devices(ev[1], ev[2])
-                elif kind == "sending":
-                    item = next((it for it in self.items if it.id == ev[1]), None)
-                    if item:
-                        item.state = "sending"
-                        self.set_status(item, f"Sending to {ev[2]}", MUTED, animate=True)
-                elif kind == "result":
-                    self.handle_result(ev[1], ev[2], ev[3])
-                elif kind == "send_done":
-                    self.handle_send_done(ev[1], ev[2])
-                elif kind == "zipped":
-                    self.handle_zipped(*ev[1:])
-                elif kind == "open":
-                    self.show_window()
-                    if ev[1]:
-                        self.show_main()
-                        self.set_notice("")
-                        self.add_paths(ev[1])
-                elif kind == "show":
-                    self.show_window()
-                elif kind == "quit":
-                    if self.quit():
-                        return
-        except queue.Empty:
-            pass
-        self.root.after(50, self.process_events)
+    def on_opened(self, paths):
+        self.show_window()
+        if paths:
+            self.show_main()
+            self.set_notice("")
+            self.add_paths(paths)
 
     def handle_zipped(self, item_id, path, size, err):
         item = next((it for it in self.items if it.id == item_id), None)
@@ -1384,97 +1556,95 @@ class App:
             return
         if err:
             item.state = "broken"
-            self.set_status(item, "Failed: Folder could not be zipped", RED)
+            self.set_status(item, "Failed: Folder could not be zipped", "red")
         else:
             item.path = path
             item.size = size
             item.state = "ready"
-            item.size_label.configure(text=format_size(size))
-            self.set_status(item, "Ready", MUTED)
+            if item.row is not None:
+                item.row.setText(COL_SIZE, format_size(size))
+            self.set_status(item, "Ready", "muted")
         self.update_send_button()
 
     def animate(self):
         self.tick = (self.tick + 1) % 3
         for it in self.items:
-            if it.animate:
-                self.set_status(it, it.status, it.status_color, animate=True)
+            if it.animate and it.row is not None:
+                it.row.setText(COL_STATUS, self.status_display(it))
         if self.sending:
             self.update_send_button()
-        self.root.after(350, self.animate)
 
-    def set_notice(self, text, color=MUTED):
-        self.notice.configure(text=text, foreground=color)
+    def set_notice(self, text, kind="muted"):
+        self.notice.setText(text)
+        self.set_label_color(self.notice, kind)
 
     # ------------------------------------------------------------------ window, tray, quit
 
+    def restore_geometry(self):
+        saved = self.settings.get("geometry") or ""
+        # Older versions saved Tk's "760x560+10+10"; Qt's is base64 and also keeps the window on a visible screen.
+        if saved and not re.match(r"^\d+x\d+", saved):
+            if self.win.restoreGeometry(QByteArray.fromBase64(saved.encode("ascii", "ignore"))):
+                return
+        self.win.resize(760, 560)
+
+    def save_geometry(self):
+        self.settings["geometry"] = bytes(self.win.saveGeometry().toBase64()).decode("ascii")
+        save_settings(self.settings)
+
     def show_window(self):
-        self.root.deiconify()
-        self.root.state("normal")
-        self.root.lift()
-        self.root.attributes("-topmost", True)
-        self.root.after(200, lambda: self.root.attributes("-topmost", False))
-        self.root.focus_force()
+        if self.win.isMinimized():
+            self.win.showNormal()
+        self.win.show()
+        self.win.raise_()
+        self.win.activateWindow()
         self.refresh_devices()
 
     def ensure_tray(self):
-        if self.tray:
+        if self.tray or not QSystemTrayIcon.isSystemTrayAvailable():
             return
-        try:
-            import pystray
-        except ImportError:
-            return
-        menu = pystray.Menu(
-            pystray.MenuItem("Open", lambda icon, item: self.events.put(("show",)), default=True),
-            pystray.MenuItem("Quit", lambda icon, item: self.events.put(("quit",))),
-        )
-        self.tray = pystray.Icon("TaildropGUISender", make_icon_image(64), APP_NAME, menu)
-        threading.Thread(target=self.tray.run, daemon=True).start()
+        self.tray_menu = QMenu()
+        open_action = self.tray_menu.addAction("Open", self.show_window)
+        self.tray_menu.setDefaultAction(open_action)
+        self.tray_menu.addAction("Quit", self.quit)
+        self.tray = QSystemTrayIcon(self.icon)
+        self.tray.setToolTip(APP_NAME)
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(self.on_tray_activated)
+        self.tray.show()
+
+    def on_tray_activated(self, reason):
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.show_window()
 
     def stop_tray(self):
         if self.tray:
-            try:
-                self.tray.stop()
-            except Exception:
-                pass
+            self.tray.hide()
+            self.tray.deleteLater()
             self.tray = None
+            self.tray_menu = None
 
     def on_close(self):
+        """Close button. Returns True if the window may close (the app is quitting)."""
         if self.settings["tray"] and self.tray:
             self.save_geometry()
-            self.root.withdraw()
-            return
-        self.quit()
-
-    def save_geometry(self):
-        if self.root.state() == "normal":
-            self.settings["geometry"] = self.root.geometry()
-            save_settings(self.settings)
+            self.win.hide()
+            return False
+        return self.quit()
 
     def quit(self):
         if self.sending:
             self.show_window()
-            if not messagebox.askyesno(APP_NAME, "A send is still running. Quit anyway?", parent=self.root):
+            answer = QMessageBox.question(self.win, APP_NAME, "A send is still running. Quit anyway?")
+            if answer != QMessageBox.StandardButton.Yes:
                 return False
         self.save_geometry()
         save_settings(self.settings)
         self.stop_tray()
         self.server.close()
         shutil.rmtree(self.temp_dir, ignore_errors=True)
-        self.root.destroy()
+        self.qapp.quit()
         return True
-
-    def run(self):
-        self.root.mainloop()
-
-
-def set_dpi_awareness():
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)
-    except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
 
 
 def main():
@@ -1483,14 +1653,21 @@ def main():
     paths = [os.path.abspath(a) for a in args if not a.startswith("--")]
     os.makedirs(APP_DIR, exist_ok=True)
     if another_instance_running():
-        # Hand our files to the open copy. It may still be starting, so retry briefly.
+        # Let the open copy bring its window to the front, then hand it our files.
+        # It may still be starting, so retry briefly.
+        try:
+            ctypes.windll.user32.AllowSetForegroundWindow(-1)  # ASFW_ANY
+        except Exception:
+            pass
         deadline = time.time() + 3
         while time.time() < deadline:
             if forward_to_running_instance(paths):
                 return
             time.sleep(0.1)
-    set_dpi_awareness()
-    App(paths, startup).run()
+    qapp = QApplication(sys.argv[:1])  # file arguments are ours, not Qt's
+    qapp.setQuitOnLastWindowClosed(False)
+    app = App(qapp, paths, startup)  # noqa: F841 (kept alive for the event loop)
+    sys.exit(qapp.exec())
 
 
 if __name__ == "__main__":
