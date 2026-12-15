@@ -62,7 +62,7 @@ STATUS_COLORS = {
 
 # List columns
 COL_X, COL_PREVIEW, COL_NAME, COL_TYPE, COL_SIZE, COL_TO, COL_STATUS = range(7)
-CUT_OFF = ("other", "")  # a send stopped by Cancel: counts as failed, no reason to show
+CUT_OFF = ("other", "canceled")  # a send stopped by Cancel: counts as failed, so Retry covers it
 LINES_ROLE = Qt.ItemDataRole.UserRole + 1     # status cell: list of (text, color kind) lines
 PROGRESS_ROLE = Qt.ItemDataRole.UserRole + 2  # status cell: 0..1 while sending, else None
 
@@ -1843,7 +1843,7 @@ class App:
         if cancelled:
             self.set_notice("")
         elif self.batch_failed:
-            self.set_notice("Some items failed. Press send to try again", "red")
+            self.set_notice("Some items failed. Press retry to try again", "red")
         else:
             items = f"{n_items} item" + ("" if n_items == 1 else "s")
             devs = f"{n_devices} device" + ("" if n_devices == 1 else "s")
