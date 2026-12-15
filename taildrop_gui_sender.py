@@ -62,6 +62,7 @@ STATUS_COLORS = {
 
 # List columns
 COL_X, COL_PREVIEW, COL_NAME, COL_TYPE, COL_SIZE, COL_TO, COL_STATUS = range(7)
+CUT_OFF = ("other", "")  # a send stopped by Cancel: counts as failed, no reason to show
 LINES_ROLE = Qt.ItemDataRole.UserRole + 1     # status cell: list of (text, color kind) lines
 PROGRESS_ROLE = Qt.ItemDataRole.UserRole + 2  # status cell: 0..1 while sending, else None
 
@@ -524,6 +525,7 @@ class Item:
         self.status_lines = None  # several (text, kind) lines, e.g. "Sent to:" / device names
         self.progress = None  # 0..1 while this item is being sent
         self.targets = []  # devices it was sent to (the To column); empty until it is sent
+        self.pending = []  # devices the running send/retry is sending it to
         self.sent_to = []  # devices it has reached, in order
         self.failed = {}  # device -> reason, for devices it hasn't reached yet (what Retry resends)
         self.recycled = False
@@ -718,6 +720,7 @@ class FileList(QTreeWidget):
         self.setUniformRowHeights(False)
         self.setMouseTracking(True)
         self.setItemDelegateForColumn(COL_STATUS, StatusDelegate(self))
+        self.setItemDelegateForColumn(COL_TO, StatusDelegate(self))  # colored lines, no progress bar
         h = self.header()
         h.setStretchLastSection(False)
         h.setSectionsMovable(False)
@@ -727,8 +730,8 @@ class FileList(QTreeWidget):
         h.resizeSection(COL_X, 30)
         h.resizeSection(COL_TYPE, 64)
         h.resizeSection(COL_SIZE, 78)
-        h.resizeSection(COL_TO, 110)
-        h.resizeSection(COL_STATUS, 230)
+        h.resizeSection(COL_TO, 160)
+        h.resizeSection(COL_STATUS, 190)
         h.sectionResized.connect(lambda *a: self.relayout())
 
     def relayout(self):
@@ -1507,22 +1510,43 @@ class App:
             self.show_done_look(item)
             self.tree.relayout()
 
+    def to_lines(self, item):
+        """To column lines. Not sent yet: the devices ticked now. Sent: each device with its result,
+        "<device>: sent" (green) or "<device>: failed" (red); a device being sent to right now is plain."""
+        if not item.targets:
+            devices = self.ticked_devices() if item.state in ("ready", "zipping") else []
+            return [(d, "normal") for d in devices]
+        busy = item.state in ("queued", "sending")
+        lines = []
+        for d in item.targets:
+            if busy and d in item.pending:
+                lines.append((d, "normal"))
+            elif d in item.sent_to:
+                lines.append((f"{d}: sent", "green"))
+            elif d in item.failed:
+                lines.append((f"{d}: failed", "red"))
+            else:
+                lines.append((d, "normal"))
+        return lines
+
     def show_to(self, item):
-        """To column: the devices it was sent to, or (not sent yet) the devices ticked now."""
         if item.row is None:
             return
-        devices = item.targets if item.targets else (self.ticked_devices() if item.state in ("ready", "zipping") else [])
-        text = "\n".join(devices)
-        if item.row.text(COL_TO) != text:
-            item.row.setText(COL_TO, text)
-            item.row.setToolTip(COL_TO, text)
+        lines = self.to_lines(item)
+        if item.row.data(COL_TO, LINES_ROLE) != lines:
+            item.row.setData(COL_TO, LINES_ROLE, lines)
+            item.row.setText(COL_TO, "\n".join(t for t, _ in lines))
+            # Hovering shows why a device failed, e.g. "phone: not online".
+            tip = [f"{d}: {item.failed[d]}" if item.failed.get(d) else t
+                   for (t, _), d in zip(lines, item.targets or [None] * len(lines))]
+            item.row.setToolTip(COL_TO, "\n".join(tip))
             self.tree.relayout()
 
     def show_done_look(self, item):
         """A finished row (arrived everywhere it was sent) is greyed out; its status stays green."""
         if item.row is None:
             return
-        for col in (COL_NAME, COL_TYPE, COL_SIZE, COL_TO):
+        for col in (COL_NAME, COL_TYPE, COL_SIZE):
             if item.state == "done":
                 item.row.setForeground(col, color_for("muted"))
             else:
@@ -1676,7 +1700,8 @@ class App:
         self.batch_failed = False
         self.cancel_event.clear()
         self.batch_ids = {it.id for it, _ in pairs}
-        for it, _ in pairs:
+        for it, devs in pairs:
+            it.pending = list(devs)
             it.state = "queued"
             it.progress = None
             self.set_status(it, "Waiting", "muted")
@@ -1739,10 +1764,20 @@ class App:
 
                 results[dev] = send_file(self.tailscale, path, dev, progress, self.set_proc)
                 self.set_proc(None)
+                if cancelled() and results[dev] is not None:
+                    results[dev] = CUT_OFF  # Cancel stopped it on the way: it did not arrive
+                    break
                 if results[dev] and results[dev][1] == "not online":
                     online[dev] = False  # skip it for the rest of this batch
             if cancelled():
-                break  # this item goes back to how it was before; nothing is recycled
+                # Keep what already arrived, so the device that has it never gets it twice. The device that
+                # was cut off and any not reached yet count as failed, so Retry sends there and only there.
+                # If it arrived nowhere, the item goes back to how it was before this send.
+                if any(r is None for r in results.values()):
+                    for dev in devices:
+                        results.setdefault(dev, CUT_OFF)
+                    self.bridge.result.emit(item_id, devices, results)
+                break
             self.bridge.result.emit(item_id, devices, results)
         self.bridge.send_done.emit(len(jobs), len(all_devices), cancelled())
 
@@ -1760,24 +1795,13 @@ class App:
             item.progress = fraction
             item.row.setData(COL_STATUS, PROGRESS_ROLE, fraction)
 
-    def result_lines(self, item):
-        """Sent to: / device names (green), then Failed: / device: reason (red). Empty sections are left out."""
-        lines = []
-        if item.sent_to:
-            lines.append(("Sent to:", "green"))
-            lines += [(d, "green") for d in item.sent_to]
-        if item.failed:
-            lines.append(("Failed:", "red"))
-            lines += [(f"{d}: {msg}", "red") for d, msg in item.failed.items()]
-        return lines
-
     def refresh_item_status(self, item):
-        """Show everything this item has been through: where it arrived and where it failed."""
+        """After sending: status "Done"; where it arrived or failed is shown per device in the To column."""
         item.progress = None
+        item.pending = []
         if item.sent_to or item.failed:
             item.state = "failed" if item.failed else "done"
-            lines = self.result_lines(item)
-            self.set_status(item, "\n".join(t for t, _ in lines), "red" if item.failed else "green", lines=lines)
+            self.set_status(item, "Done", "normal" if item.failed else "green")
         else:
             item.state = "ready"
             item.targets = []  # never sent after all (cancelled): To follows the ticked devices again
