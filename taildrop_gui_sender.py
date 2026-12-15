@@ -383,8 +383,67 @@ class _SHFILEOPSTRUCTW(ctypes.Structure):
                 ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", ctypes.c_wchar_p)]
 
 
+def path_size(path):
+    if os.path.isfile(path):
+        return os.path.getsize(path)
+    total = 0
+    for dirpath, _, filenames in os.walk(path):
+        for name in filenames:
+            try:
+                total += os.path.getsize(os.path.join(dirpath, name))
+            except OSError:
+                pass
+    return total
+
+
+def recycle_bin_limits(volume_root):
+    """(max bytes, nuke_on_delete) of the Recycle Bin on this volume, from the user's Recycle Bin settings."""
+    import winreg
+    k32 = ctypes.windll.kernel32
+    max_bytes, nuke = None, False
+    buf = ctypes.create_unicode_buffer(64)
+    if k32.GetVolumeNameForVolumeMountPointW(volume_root, buf, 64):
+        guid = buf.value[buf.value.find("{"):buf.value.find("}") + 1]
+        key = r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume" + "\\" + guid
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+                try:
+                    max_bytes = int(winreg.QueryValueEx(k, "MaxCapacity")[0]) * 1024 * 1024
+                except OSError:
+                    pass
+                try:
+                    nuke = bool(winreg.QueryValueEx(k, "NukeOnDelete")[0])
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    if max_bytes is None:  # never changed in Recycle Bin settings: Windows' default is about 5% of the drive
+        total = ctypes.c_ulonglong(0)
+        k32.GetDiskFreeSpaceExW(volume_root, None, ctypes.byref(total), None)
+        max_bytes = total.value * 5 // 100
+    return max_bytes, nuke
+
+
+def can_recycle(path):
+    """True only if Windows would put this file or folder in the Recycle Bin. Windows deletes for good,
+    without asking, anything on a network drive or a removable drive, anything bigger than the Recycle Bin,
+    and everything when the Recycle Bin is set to "Don't move files to the Recycle Bin"."""
+    full = os.path.abspath(path)
+    k32 = ctypes.windll.kernel32
+    root = ctypes.create_unicode_buffer(1024)
+    if not k32.GetVolumePathNameW(full, root, 1024):
+        return False
+    if k32.GetDriveTypeW(root.value) != 3:  # DRIVE_FIXED only: not network, removable, CD or RAM disk
+        return False
+    max_bytes, nuke = recycle_bin_limits(root.value)
+    return not nuke and path_size(full) <= max_bytes
+
+
 def move_to_recycle_bin(path):
-    """Move a file or folder to the Recycle Bin (it can be restored from there). True if it is gone."""
+    """Move a file or folder to the Recycle Bin (it can be restored from there). True if it is gone.
+    If Windows couldn't put it in the Recycle Bin (it would delete it for good), it is left where it is."""
+    if not can_recycle(path):
+        return False
     FO_DELETE = 3
     flags = 0x0040 | 0x0010 | 0x0004 | 0x0400  # ALLOWUNDO | NOCONFIRMATION | SILENT | NOERRORUI
     names = ctypes.create_unicode_buffer(os.path.abspath(path) + "\0")  # list must end with two nulls
