@@ -1072,7 +1072,7 @@ class App:
         qapp.setWindowIcon(self.icon)
         self.win = Window(self)
         self.win.setWindowTitle(APP_NAME)
-        self.win.setMinimumSize(600, 460)
+        self.win.setMinimumSize(800, 460)  # room for the device pane and the file list's columns
         self.restore_geometry()
 
         self.title_font = QFont(qapp.font())
@@ -1165,29 +1165,57 @@ class App:
 
     def build_main(self):
         m = self.main = QWidget()
-        v = QVBoxLayout(m)
-        v.setContentsMargins(14, 12, 14, 12)
-        v.setSpacing(0)
+        panes = QHBoxLayout(m)
+        panes.setContentsMargins(14, 12, 14, 12)
+        panes.setSpacing(12)
 
-        top = QHBoxLayout()
+        # ---- left pane: devices. "Send to", Select all / Deselect all, then one device per line.
+        left = QWidget()
+        left.setFixedWidth(200)
+        lv = QVBoxLayout(left)
+        lv.setContentsMargins(0, 0, 0, 0)
+        lv.setSpacing(0)
         title = QLabel("Send to")
         title.setFont(self.title_font)
-        top.addWidget(title)
-        top.addStretch(1)
+        lv.addWidget(title)
+        sel = QHBoxLayout()
+        sel.setSpacing(6)
         self.btn_select = QPushButton("Select all")
         self.btn_select.clicked.connect(self.select_all)
-        top.addWidget(self.btn_select)
+        sel.addWidget(self.btn_select)
         self.btn_deselect = QPushButton("Deselect all")
         self.btn_deselect.clicked.connect(self.deselect_all)
-        top.addWidget(self.btn_deselect)
-        v.addLayout(top)
-
+        sel.addWidget(self.btn_deselect)
+        lv.addSpacing(8)
+        lv.addLayout(sel)
         self.dev_grid = DeviceGrid()
         self.dev_msg = self.dev_grid.msg
         self.dev_grid.show_message("Looking for devices...")
         self.set_label_color(self.dev_msg, "muted")
-        v.addSpacing(6)
-        v.addWidget(self.dev_grid)
+        dev_scroll = QScrollArea()  # a long device list scrolls
+        dev_scroll.setWidgetResizable(True)
+        dev_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        dev_holder = QWidget()
+        hv = QVBoxLayout(dev_holder)
+        hv.setContentsMargins(0, 0, 0, 0)
+        hv.addWidget(self.dev_grid)
+        hv.addStretch(1)
+        dev_scroll.setWidget(dev_holder)
+        lv.addSpacing(10)
+        lv.addWidget(dev_scroll, 1)
+        panes.addWidget(left)
+
+        divider = QFrame()
+        divider.setFrameShape(QFrame.Shape.VLine)
+        divider.setFrameShadow(QFrame.Shadow.Sunken)
+        panes.addWidget(divider)
+
+        # ---- main pane: everything else
+        right = QWidget()
+        v = QVBoxLayout(right)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(0)
+        panes.addWidget(right, 1)
 
         # Hint line with bold keywords, and the Upload and Enter text buttons on its right.
         hint_row = QHBoxLayout()
@@ -1206,7 +1234,6 @@ class App:
         enter = QPushButton("Enter text")
         enter.clicked.connect(self.show_text_box)
         hint_row.addWidget(enter, 0, Qt.AlignmentFlag.AlignVCenter)
-        v.addSpacing(12)
         v.addLayout(hint_row)
         v.addSpacing(6)
 
@@ -2317,7 +2344,7 @@ class App:
         if saved and not re.match(r"^\d+x\d+", saved):
             if self.win.restoreGeometry(QByteArray.fromBase64(saved.encode("ascii", "ignore"))):
                 return
-        self.win.resize(760, 560)
+        self.win.resize(960, 600)
 
     def save_geometry(self):
         self.settings["geometry"] = bytes(self.win.saveGeometry().toBase64()).decode("ascii")
