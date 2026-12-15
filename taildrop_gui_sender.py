@@ -1483,15 +1483,14 @@ class App:
         lst = self.hist_list
         lst.clear()
         lst.setItemDelegateForColumn(2, self.hist_to_delegate if sent else self.hist_plain_delegate)
-        headers = ["Name", "Size", "To", "Date"] if sent else ["Name", "Size", "Date"]
+        headers = ["Name", "Size", "To", "Date"] if sent else ["Name", "Size", "Location", "Date"]
         lst.setColumnCount(len(headers))
         lst.setHeaderLabels(headers)
         h = lst.header()
         h.setStretchLastSection(False)
         h.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         h.resizeSection(1, 78)
-        if sent:
-            h.resizeSection(2, 160)
+        h.resizeSection(2, 160 if sent else 240)
         h.resizeSection(len(headers) - 1, 130)
         for e in reversed(self.history["sent" if sent else "received"]):
             date = str(e.get("time", ""))[:16]
@@ -1503,10 +1502,13 @@ class App:
                 row.setData(2, LINES_ROLE, lines)
                 row.setToolTip(2, "\n".join(f"{d}: {why}" if why else f"{d}: {r}" for d, r, why in results))
             else:
-                row = QTreeWidgetItem([e.get("name", ""), format_size(e.get("size")), date])
-                row.setData(0, Qt.ItemDataRole.UserRole, e.get("path", ""))
-                if e.get("path"):
-                    row.setToolTip(0, e["path"])
+                path = e.get("path", "")
+                folder = os.path.dirname(path) if path else ""
+                row = QTreeWidgetItem([e.get("name", ""), format_size(e.get("size")), folder, date])
+                row.setData(0, Qt.ItemDataRole.UserRole, path)
+                if path:
+                    row.setToolTip(0, path)
+                    row.setToolTip(2, folder)
             lst.addTopLevelItem(row)
 
     def open_history_item(self, row, column):
