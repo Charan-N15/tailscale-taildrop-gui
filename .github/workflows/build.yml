@@ -1,0 +1,99 @@
+# Builds the app on Windows, macOS and Linux (x64 and ARM, e.g. Raspberry Pi), checks that each one starts,
+# and for a version tag (v0.2.0) puts all the downloads in a draft release, to be written and published by hand.
+# Run it by pushing a tag, or from the Actions tab (Run workflow) to only build.
+name: build
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            os: windows-latest
+          - name: macos
+            os: macos-14
+          # Linux: built on the oldest Ubuntu that PySide6 supports, so it runs on as many systems as possible.
+          - name: linux-x64
+            os: ubuntu-22.04
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.15"
+
+      - name: Inno Setup (Windows installer)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+
+      - name: Libraries Qt needs, and appimagetool (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libegl1 libgl1 libfontconfig1 libdbus-1-3 libxkbcommon0 libxkbcommon-x11-0 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
+            libxcb-shape0 libxcb-xinerama0 libxcb-xfixes0 libxcb-util1 libxcb-xkb1
+          curl -fsSL -o appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$(uname -m).AppImage"
+          chmod +x appimagetool
+          echo "APPIMAGETOOL=$PWD/appimagetool" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: python build.py
+
+      - name: Check that it starts (Windows)
+        if: runner.os == 'Windows'
+        run: python dev/smoke_test.py "dist/Taildrop GUI Sender/Taildrop GUI Sender.exe"
+      - name: Check that it starts (macOS)
+        if: runner.os == 'macOS'
+        run: python dev/smoke_test.py "dist/Taildrop GUI Sender.app"
+      - name: Check that it starts (Linux)
+        if: runner.os == 'Linux'
+        run: python dev/smoke_test.py dist/*.AppImage
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            dist/Taildrop-GUI-Sender-*.zip
+            dist/Taildrop-GUI-Sender-*.exe
+            dist/Taildrop-GUI-Sender-*.dmg
+            dist/Taildrop-GUI-Sender-*.AppImage
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: downloads
+          merge-multiple: true
+      - name: Draft release with the downloads
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          ls -l downloads
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" downloads/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" downloads/* --draft --title "$TAG" --notes "" --repo "$GITHUB_REPOSITORY"
+          fi

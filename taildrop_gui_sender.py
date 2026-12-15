@@ -27,14 +27,33 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QC
 # zipfile is imported where it is used.
 
 APP_NAME = "Taildrop GUI Sender"
-APP_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "TaildropGUISender")
+APP_VERSION = "0.2.0"
+WINDOWS = sys.platform == "win32"
+MACOS = sys.platform == "darwin"
+LINUX = not (WINDOWS or MACOS)
+
+
+def _app_dir():
+    """Where settings and history live: %APPDATA% on Windows, Application Support on macOS, ~/.config on Linux."""
+    home = os.path.expanduser("~")
+    if WINDOWS:
+        base = os.environ.get("APPDATA") or home
+    elif MACOS:
+        base = os.path.join(home, "Library", "Application Support")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
+    return os.path.join(base, "TaildropGUISender")
+
+
+APP_DIR = _app_dir()
 SETTINGS_PATH = os.path.join(APP_DIR, "settings.json")
 INSTANCE_PATH = os.path.join(APP_DIR, "instance.json")
 HISTORY_PATH = os.path.join(APP_DIR, "history.json")
 HISTORY_LIMIT = 1000  # newest entries kept per list
 TEMP_ROOT = os.path.join(tempfile.gettempdir(), "TaildropGUISender")
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-CREATE_NO_WINDOW = 0x08000000
+CREATE_NO_WINDOW = 0x08000000 if WINDOWS else 0  # Windows: no console window flashing up
+DESKTOP_ID = "io.github.charan_n15.TaildropGUISender"  # .desktop files on Linux, LaunchAgent on macOS
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".ico"}
 PREVIEW_SIZES = {"small": 32, "medium": 64, "large": 128}
@@ -127,6 +146,10 @@ def now_text():
 
 def downloads_dir():
     """The user's Downloads folder (wherever it was moved to), which is where Tailscale saves received files."""
+    if not WINDOWS:
+        from PySide6.QtCore import QStandardPaths  # macOS: ~/Downloads; Linux: XDG_DOWNLOAD_DIR
+        found = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation)
+        return found or os.path.join(os.path.expanduser("~"), "Downloads")
     path = ctypes.c_wchar_p()
     guid = _GUID.parse("374DE290-123F-4565-9164-39C4925E467B")  # FOLDERID_Downloads
     try:
@@ -153,13 +176,32 @@ def find_tailscale():
     found = shutil.which("tailscale")
     if found:
         return found
-    for var in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
-        base = os.environ.get(var)
-        if base:
-            path = os.path.join(base, "Tailscale", "tailscale.exe")
-            if os.path.isfile(path):
-                return path
-    return None
+    if WINDOWS:
+        places = [os.path.join(os.environ[var], "Tailscale", "tailscale.exe")
+                  for var in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA") if os.environ.get(var)]
+    elif MACOS:
+        # An app opened from Finder gets a short PATH, so look where each Tailscale install puts its CLI:
+        # the app's own (Mac App Store and standalone), then Homebrew and the open source tailscaled.
+        places = ["/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+                  os.path.expanduser("~/Applications/Tailscale.app/Contents/MacOS/Tailscale"),
+                  "/opt/homebrew/bin/tailscale", "/usr/local/bin/tailscale"]
+    else:
+        places = ["/usr/bin/tailscale", "/usr/local/bin/tailscale", "/usr/sbin/tailscale", "/snap/bin/tailscale"]
+    return next((p for p in places if os.path.isfile(p)), None)
+
+
+def child_env():
+    """Environment for programs we start. A Linux build sets LD_LIBRARY_PATH to its own bundled libraries;
+    other programs (xdg-open, the file manager) must get the system's back."""
+    if not LINUX or not getattr(sys, "frozen", False):
+        return None
+    env = dict(os.environ)
+    original = env.pop("LD_LIBRARY_PATH_ORIG", None)
+    if original is None:
+        env.pop("LD_LIBRARY_PATH", None)
+    else:
+        env["LD_LIBRARY_PATH"] = original
+    return env
 
 
 def run_tailscale(exe, args, timeout=None):
@@ -171,13 +213,14 @@ def run_tailscale(exe, args, timeout=None):
         stderr=subprocess.PIPE,
         timeout=timeout,
         creationflags=CREATE_NO_WINDOW,
+        env=child_env(),
     )
 
 
 def popen_tailscale(exe, args):
     """Start the Tailscale CLI with pipes on all three streams, without a console window."""
     return subprocess.Popen([exe] + args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW)
+                            stderr=subprocess.PIPE, creationflags=CREATE_NO_WINDOW, env=child_env())
 
 
 def send_file(exe, path, device, on_progress, on_start):
@@ -255,6 +298,15 @@ def describe_tailscale_problem(exe):
     return "Tailscale is not running"
 
 
+OPERATOR_HELP = "Tailscale needs permission. Run this once:"
+OPERATOR_COMMAND = "sudo tailscale set --operator=$USER"  # shown under OPERATOR_HELP, in a box to copy from
+
+
+def needs_operator(output):
+    """Linux: Tailscale refuses Taildrop to users other than root and its "operator"."""
+    return LINUX and "access denied" in output.lower()
+
+
 def load_devices(exe):
     """Return (devices, error). Uses `tailscale file cp --targets`, which only lists
     devices that can receive Taildrop files and never includes this PC."""
@@ -267,6 +319,8 @@ def load_devices(exe):
     except OSError:
         return None, "Tailscale could not be started."
     if r.returncode != 0:
+        if needs_operator(decode(r.stderr) + decode(r.stdout)):
+            return None, OPERATOR_HELP
         return None, describe_tailscale_problem(exe)
     devices = []
     for line in decode(r.stdout).splitlines():
@@ -287,6 +341,8 @@ def send_error(output):
         return ("device", "not online")
     if "no such host" in low or "unknown target" in low or ("not found" in low and "lookup" in low):
         return ("device", "not found")
+    if needs_operator(low):
+        return ("other", "Tailscale needs permission")
     if "cannot find the file" in low or "no such file" in low:
         return ("other", "File is missing")
     if "access is denied" in low or "permission denied" in low:
@@ -342,7 +398,8 @@ def unique_path(folder, filename):
 def launch_command():
     """(program, arguments) that start this app, for the Run key and the Send to shortcut."""
     if getattr(sys, "frozen", False):
-        return sys.executable, ""
+        # A Linux AppImage runs from a temporary mount; $APPIMAGE is the file itself, which stays put.
+        return os.environ.get("APPIMAGE") or sys.executable, ""
     exe = sys.executable
     pythonw = os.path.join(os.path.dirname(exe), "pythonw.exe")
     if os.path.isfile(pythonw):
@@ -350,21 +407,82 @@ def launch_command():
     return exe, f'"{os.path.abspath(__file__)}"'
 
 
-def set_start_with_windows(enabled):
-    import winreg
-    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
-        if enabled:
-            program, args = launch_command()
-            winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, f'"{program}" {args} --startup'.replace("  ", " "))
-        else:
-            try:
-                winreg.DeleteValue(key, APP_NAME)
-            except FileNotFoundError:
-                pass
+def launch_argv(*extra):
+    """launch_command() as a list, for macOS and Linux."""
+    program, args = launch_command()
+    return [program] + ([os.path.abspath(__file__)] if args else []) + list(extra)
+
+
+def desktop_exec(argv):
+    """Quote a command for the Exec line of a Linux .desktop file."""
+    def quote(a):
+        if a.startswith("%"):
+            return a
+        return '"' + a.replace("\\", "\\\\").replace('"', '\\"').replace("`", "\\`").replace("$", "\\$") + '"'
+    return " ".join(quote(a) for a in argv)
+
+
+def autostart_path():
+    if MACOS:
+        return os.path.expanduser(f"~/Library/LaunchAgents/{DESKTOP_ID}.plist")
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "autostart", DESKTOP_ID + ".desktop")
+
+
+def write_text_file(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def set_start_at_login(enabled):
+    """Windows: Run key. macOS: a LaunchAgent. Linux: an autostart .desktop file. All only for this user."""
+    if WINDOWS:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                program, args = launch_command()
+                winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, f'"{program}" {args} --startup'.replace("  ", " "))
+            else:
+                try:
+                    winreg.DeleteValue(key, APP_NAME)
+                except FileNotFoundError:
+                    pass
+        return
+    path = autostart_path()
+    if not enabled:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    if MACOS:
+        import plistlib
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            plistlib.dump({"Label": DESKTOP_ID, "ProgramArguments": launch_argv("--startup"),
+                           "RunAtLoad": True, "ProcessType": "Interactive"}, f)
+    else:
+        write_text_file(path, "[Desktop Entry]\nType=Application\n"
+                              f"Name={APP_NAME}\nExec={desktop_exec(launch_argv('--startup'))}\n"
+                              f"Icon={icon_file()}\nTerminal=false\nX-GNOME-Autostart-enabled=true\n")
 
 
 def send_to_shortcut_path():
+    """Windows: the "Send to" shortcut. Linux: a .desktop file that puts the app in "Open with" (and the app menu)."""
+    if LINUX:
+        base = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+        return os.path.join(base, "applications", DESKTOP_ID + ".desktop")
     return os.path.join(os.environ.get("APPDATA", ""), "Microsoft", "Windows", "SendTo", APP_NAME + ".lnk")
+
+
+def icon_file():
+    """The app icon as a PNG in the settings folder, for .desktop files on Linux."""
+    path = os.path.join(APP_DIR, "icon.png")
+    if not os.path.exists(path):
+        os.makedirs(APP_DIR, exist_ok=True)
+        icon_image(256).save(path, "PNG")
+    return path
 
 
 class _GUID(ctypes.Structure):
@@ -376,10 +494,10 @@ class _GUID(ctypes.Structure):
         return cls.from_buffer_copy(uuid.UUID(text).bytes_le)
 
 
-def _com_method(obj, index, *argtypes, restype=ctypes.HRESULT):
-    """Method number `index` of a COM object's vtable. HRESULT failures raise OSError."""
+def _com_method(obj, index, *argtypes, restype=None):
+    """Method number `index` of a COM object's vtable. HRESULT failures raise OSError. (Windows only)"""
     vtable = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
-    return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtable[index])
+    return ctypes.WINFUNCTYPE(restype or ctypes.HRESULT, ctypes.c_void_p, *argtypes)(vtable[index])
 
 
 def create_shortcut(path, target, args, description):
@@ -414,12 +532,34 @@ def set_send_to_menu(enabled):
     if not enabled:
         if os.path.exists(path):
             os.remove(path)
+        if LINUX:
+            refresh_desktop_database(os.path.dirname(path))
+        return
+    if LINUX:
+        write_text_file(path, "[Desktop Entry]\nType=Application\n"
+                              f"Name={APP_NAME}\n"
+                              f"Exec={desktop_exec(launch_argv('%F'))}\nIcon={icon_file()}\nTerminal=false\n"
+                              "Categories=Network;FileTransfer;\n"
+                              "MimeType=application/octet-stream;inode/directory;text/plain;image/png;image/jpeg;"
+                              "application/pdf;application/zip;all/all;\n")
+        refresh_desktop_database(os.path.dirname(path))
         return
     program, args = launch_command()
     os.makedirs(os.path.dirname(path), exist_ok=True)
     create_shortcut(path, program, args, "Send with " + APP_NAME)
     if not os.path.exists(path):
         raise OSError("The shortcut could not be created.")
+
+
+def refresh_desktop_database(folder):
+    """Linux: tell file managers about a changed .desktop file now rather than at next login (if the tool exists)."""
+    tool = shutil.which("update-desktop-database")
+    if tool:
+        try:
+            subprocess.run([tool, folder], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=10, env=child_env())
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
 
 class _SHFILEOPSTRUCTW(ctypes.Structure):
@@ -486,7 +626,11 @@ def can_recycle(path):
 
 def move_to_recycle_bin(path):
     """Move a file or folder to the Recycle Bin (it can be restored from there). True if it is gone.
-    If Windows couldn't put it in the Recycle Bin (it would delete it for good), it is left where it is."""
+    If Windows couldn't put it in the Recycle Bin (it would delete it for good), it is left where it is.
+    macOS and Linux: Qt moves it to the Trash, and leaves it where it is if it can't (it never deletes)."""
+    if not WINDOWS:
+        from PySide6.QtCore import QFile
+        return bool(QFile.moveToTrash(os.path.abspath(path))) and not os.path.exists(path)
     if not can_recycle(path):
         return False
     FO_DELETE = 3
@@ -497,21 +641,26 @@ def move_to_recycle_bin(path):
     return ok and not os.path.exists(path)
 
 
+def icon_image(size):
+    """Placeholder icon: plain dark square with an up arrow. (build.py also uses it for the app files.)"""
+    img = QImage(size, size, QImage.Format.Format_ARGB32)
+    img.fill(QColor("#2b2b2b"))
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QColor("#ffffff"))
+    s = size / 64
+    p.drawPolygon(QPolygonF([QPointF(x * s, y * s) for x, y in
+                             ((32, 12), (52, 34), (40, 34), (40, 52), (24, 52), (24, 34), (12, 34))]))
+    p.end()
+    return img
+
+
 def make_icon():
-    """Placeholder icon (window and tray): plain dark square with an up arrow."""
+    """The window and tray icon."""
     icon = QIcon()
     for size in (16, 20, 24, 32, 40, 48, 64, 128, 256):
-        pm = QPixmap(size, size)
-        pm.fill(QColor("#2b2b2b"))
-        p = QPainter(pm)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#ffffff"))
-        s = size / 64
-        p.drawPolygon(QPolygonF([QPointF(x * s, y * s) for x, y in
-                                 ((32, 12), (52, 34), (40, 34), (40, 52), (24, 52), (24, 34), (12, 34))]))
-        p.end()
-        icon.addPixmap(pm)
+        icon.addPixmap(QPixmap.fromImage(icon_image(size)))
     return icon
 
 
@@ -537,6 +686,17 @@ def another_instance_running():
     """Instant check using a named Windows mutex. Only when one exists do we try to
     connect: on Windows a refused connection to localhost takes about 2 seconds."""
     global _instance_mutex
+    if not WINDOWS:
+        # macOS and Linux: a lock on a file in the settings folder, held until this copy exits.
+        import fcntl
+        try:
+            _instance_mutex = open(os.path.join(APP_DIR, "instance.lock"), "a")
+            fcntl.flock(_instance_mutex, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return False
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateMutexW.restype = ctypes.c_void_p
     name = "Local\\TaildropGUISender-%08x" % zlib.crc32(os.path.normcase(APP_DIR).encode("utf-8"))
@@ -629,7 +789,7 @@ class IncomingWatcher:
                 self.proc = subprocess.Popen(
                     [self.exe, "debug", "watch-ipn", "--peer-changes=false", "--peer-patches=false"],
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                    creationflags=CREATE_NO_WINDOW)
+                    creationflags=CREATE_NO_WINDOW, env=child_env())
                 self.read(self.proc.stdout)
             except OSError:
                 pass
@@ -665,6 +825,61 @@ class IncomingWatcher:
                 self.proc.kill()
             except OSError:
                 pass
+
+
+class FileGetter:
+    """Linux: Tailscale keeps received files in its own inbox until `tailscale file get` takes them out (they wait
+    there, even across restarts). While the app runs this takes them into the receive folder as they come, and
+    first whatever came while it was closed. Calls on_file(path, size) from its own thread for each one."""
+
+    WROTE = re.compile(r"wrote (.*) as (.*) \((\d+) bytes\)\s*$")  # printed by --verbose (cmd/tailscale/cli/file.go)
+
+    def __init__(self, exe, folder, on_file):
+        self.exe = exe
+        self.folder = folder  # called each time the getter starts, so a changed setting takes effect
+        self.on_file = on_file
+        self.proc = None
+        self.stopped = False
+        self.quick = False
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while not self.stopped:
+            folder = self.folder()
+            try:
+                self.proc = subprocess.Popen(
+                    [self.exe, "file", "get", "--loop", "--verbose", "--conflict=rename", folder],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=child_env(),
+                    start_new_session=True)  # its own process group, so restart() stops all of it
+                for line in iter(self.proc.stdout.readline, b""):
+                    # "wrote <name> as <folder>/<saved name> (<n> bytes)". The name could contain " as ", so
+                    # find where the folder starts.
+                    m = self.WROTE.search(decode(line).rstrip("\n"))
+                    if m:
+                        text = m.group(0)
+                        at = text.rfind(" as " + os.path.join(folder, ""))
+                        path = text[at + 4:text.rfind(" (")] if at >= 0 else m.group(2)
+                        self.on_file(path, int(m.group(3)))
+                self.proc.wait()
+            except OSError:
+                pass
+            if self.quick:
+                self.quick = False
+            elif not self.stopped:
+                time.sleep(10)  # Tailscale stopped, or no permission yet: try again
+
+    def restart(self):
+        """Start again right away with the current receive folder."""
+        self.quick = True
+        if self.proc is not None:
+            try:
+                os.killpg(self.proc.pid, 9)  # SIGKILL to the process group (POSIX only, like this class)
+            except OSError:
+                pass
+
+    def stop(self):
+        self.stopped = True
+        self.restart()
 
 
 _claimed_lock = threading.Lock()
@@ -798,6 +1013,31 @@ class Window(QWidget):
         self.app.on_drop(event)
 
 
+class AppEvents(QObject):
+    """macOS sends some things to the application rather than as program arguments or to the window:
+    files opened with the app (Finder's Open With, dropped on its Dock icon), Quit (Cmd+Q, the Dock menu,
+    logging out) and clicks on the Dock icon."""
+
+    def __init__(self, app):
+        super().__init__()
+        self.app = app
+
+    def eventFilter(self, obj, event):
+        kind = event.type()
+        if kind == QEvent.Type.FileOpen:
+            path = event.file()
+            if path:
+                self.app.bridge.opened.emit([os.path.abspath(path)])
+            return True
+        if kind == QEvent.Type.Quit and not self.app.quitting:
+            # Closing to the tray would refuse Qt's own quit, so quit our way (which asks if a send is running).
+            QTimer.singleShot(0, self.app.quit)
+            return True
+        if kind == QEvent.Type.ApplicationActivate and obj is self.app.qapp and not self.app.win.isVisible():
+            QTimer.singleShot(0, self.app.show_window)  # Dock icon clicked while the window is hidden in the tray
+        return False
+
+
 class DeviceGrid(QWidget):
     """Device checkboxes in as many columns as fit, or a message when there are none."""
 
@@ -808,6 +1048,10 @@ class DeviceGrid(QWidget):
         self.msg = QLabel()
         self.msg.setWordWrap(True)
         outer.addWidget(self.msg)
+        self.command = QLineEdit()  # a command to run, under the message: one line, easy to select and copy
+        self.command.setReadOnly(True)
+        self.command.hide()
+        outer.addWidget(self.command)
         self.inner = QWidget()
         self.grid = QGridLayout(self.inner)
         self.grid.setContentsMargins(0, 0, 0, 0)
@@ -817,10 +1061,13 @@ class DeviceGrid(QWidget):
         self.checks = []
         self.cols = 0
 
-    def show_message(self, text):
+    def show_message(self, text, command=""):
         self.set_checks([])
         self.msg.setText(text)
         self.msg.show()
+        self.command.setText(command)
+        self.command.setCursorPosition(0)
+        self.command.setVisible(bool(command))
 
     def set_checks(self, checks):
         for cb in self.checks:
@@ -830,6 +1077,8 @@ class DeviceGrid(QWidget):
         self.checks = checks
         self.cols = 0
         self.msg.setVisible(not checks)
+        if checks:
+            self.command.hide()
         self.inner.setVisible(bool(checks))
         self.relayout()
 
@@ -1046,6 +1295,7 @@ class App:
         self.tick = 0
         self.tray = None
         self.tray_menu = None
+        self.quitting = False
         self.thumbs = {}
         self.dragging = False
         self.label_kinds = {}  # QLabel -> color kind, re-applied when Windows switches light/dark
@@ -1098,6 +1348,9 @@ class App:
         QGuiApplication.styleHints().colorSchemeChanged.connect(lambda *a: QTimer.singleShot(0, self.apply_colors))
 
         self.server = InstanceServer(self.bridge.opened.emit)
+        if MACOS:
+            self.app_events = AppEvents(self)
+            qapp.installEventFilter(self.app_events)
 
         if initial_paths:
             self.add_paths(initial_paths)
@@ -1121,7 +1374,9 @@ class App:
         QTimer.singleShot(0, self.finish_startup)
 
     def finish_startup(self):
-        if self.tailscale:
+        if self.tailscale and LINUX:
+            self.watcher = FileGetter(self.tailscale, self.receive_target, self.on_file_got)
+        elif self.tailscale:
             self.watcher = IncomingWatcher(self.tailscale, self.on_incoming_file)
         if self.settings["tray"]:
             self.ensure_tray()
@@ -1220,7 +1475,8 @@ class App:
         # Hint line with bold keywords, and the Upload and Enter text buttons on its right.
         hint_row = QHBoxLayout()
         hint_row.setSpacing(6)
-        hint = QLabel("<b>Ctrl+V</b>, <b>Upload</b>, <b>Drag and drop</b>, or <b>Directly enter</b>"
+        paste = "Cmd+V" if MACOS else "Ctrl+V"
+        hint = QLabel(f"<b>{paste}</b>, <b>Upload</b>, <b>Drag and drop</b>, or <b>Directly enter</b>"
                       " your images, text, files, folders, and more!")
         hint.setTextFormat(Qt.TextFormat.RichText)
         hint.setWordWrap(True)
@@ -1420,11 +1676,19 @@ class App:
         self.set_label_color(note, "muted")
         f.addWidget(note)
 
-        section("Windows")
-        self.cb_startup = check("Start with Windows", self.settings["start_with_windows"], self.on_startup_changed)
+        section("Windows" if WINDOWS else "macOS" if MACOS else "Linux")
+        self.cb_startup = check("Start at login", self.settings["start_with_windows"], self.on_startup_changed)
         self.cb_tray = check("Minimize to the tray when closed", self.settings["tray"], self.on_tray_changed)
-        self.cb_sendto = check('Add to the Explorer "Send to" menu', self.settings["send_to_menu"],
-                               self.on_sendto_changed)
+        # Some Linux desktops (GNOME without the AppIndicator extension) have no tray: then there is no such setting.
+        self.cb_tray.setVisible(QSystemTrayIcon.isSystemTrayAvailable())
+        self.cb_sendto = None
+        if WINDOWS:
+            self.cb_sendto = check('Add to the Explorer "Send to" menu', self.settings["send_to_menu"],
+                                   self.on_sendto_changed)
+        elif LINUX:
+            self.cb_sendto = check('Add to the "Open with" menu', self.settings["send_to_menu"],
+                                   self.on_sendto_changed)
+        # macOS: no setting. The app is always in Finder's "Open With" menu and takes files dropped on its Dock icon.
 
         f.addSpacing(12)
         line = QFrame()
@@ -1506,7 +1770,7 @@ class App:
 
     def fill_history(self):
         sent = self.btn_hist_sent.isChecked()
-        self.hist_note.setVisible(not sent)
+        self.hist_note.setVisible(not sent and not LINUX)  # Linux: the app takes in what came while it was closed
         lst = self.hist_list
         lst.clear()
         lst.setItemDelegateForColumn(2, self.hist_to_delegate if sent else self.hist_plain_delegate)
@@ -1539,12 +1803,25 @@ class App:
             lst.addTopLevelItem(row)
 
     def open_history_item(self, row, column):
-        """Double-clicking a received file shows it in Explorer."""
+        """Double-clicking a received file shows it in Explorer or Finder (Linux: opens its folder)."""
         path = row.data(0, Qt.ItemDataRole.UserRole)
-        if path and os.path.exists(path):
-            subprocess.Popen(f'explorer /select,"{path}"')
-        elif path and os.path.isdir(os.path.dirname(path)):
-            os.startfile(os.path.dirname(path))
+        folder = os.path.dirname(path) if path else ""
+        if not (folder and os.path.isdir(folder)):
+            return
+        exists = os.path.exists(path)
+        try:
+            if WINDOWS:
+                if exists:
+                    subprocess.Popen(f'explorer /select,"{path}"')
+                else:
+                    os.startfile(folder)
+            elif MACOS:
+                subprocess.Popen(["open", "-R", path] if exists else ["open", folder])
+            else:
+                subprocess.Popen(["xdg-open", folder], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, env=child_env())
+        except OSError:
+            pass
 
     def add_history(self, kind, entry):
         self.history[kind].append(entry)
@@ -1580,6 +1857,18 @@ class App:
                                    "size": size if isinstance(size, int) and size >= 0 else None,
                                    "time": now_text(), "path": path or ""})
 
+    def receive_target(self):
+        """Linux: the folder `tailscale file get` saves into (the setting, or Downloads)."""
+        folder = self.settings.get("receive_folder") or ""
+        if not (folder and os.path.isdir(folder)):
+            folder = downloads_dir()
+            os.makedirs(folder, exist_ok=True)
+        return folder
+
+    def on_file_got(self, path, size):
+        """From the Linux getter's thread: a file was saved into the receive folder."""
+        self.bridge.received.emit({"name": os.path.basename(path), "size": size, "time": now_text(), "path": path})
+
     def on_received(self, entry):
         self.add_history("received", entry)
 
@@ -1611,6 +1900,8 @@ class App:
     def set_receive_folder(self, path):
         self.set_setting("receive_folder", path)
         self.show_receive_folder()
+        if isinstance(self.watcher, FileGetter):
+            self.watcher.restart()
 
     def set_setting(self, key, value):
         self.settings[key] = value
@@ -1630,7 +1921,7 @@ class App:
 
     def on_startup_changed(self, want):
         try:
-            set_start_with_windows(want)
+            set_start_at_login(want)
             self.set_setting("start_with_windows", want)
         except OSError as e:
             self.cb_startup.setChecked(not want)
@@ -1649,7 +1940,8 @@ class App:
             self.set_setting("send_to_menu", want)
         except OSError as e:
             self.cb_sendto.setChecked(not want)
-            self.settings_notice.setText(f'Could not change the "Send to" menu: {e}')
+            menu = '"Open with"' if LINUX else '"Send to"'
+            self.settings_notice.setText(f"Could not change the {menu} menu: {e}")
 
     # ------------------------------------------------------------------ devices
 
@@ -1683,7 +1975,8 @@ class App:
         self.device_key = key
         self.device_checks = {}
         if err or not self.devices:
-            self.dev_grid.show_message(err or "No eligible devices on tailnet")
+            self.dev_grid.show_message(err or "No eligible devices on tailnet",
+                                       OPERATOR_COMMAND if err == OPERATOR_HELP else "")
             self.set_label_color(self.dev_msg, "red" if err else "muted")
         else:
             checks = []
@@ -2384,6 +2677,8 @@ class App:
 
     def on_close(self):
         """Close button. Returns True if the window may close (the app is quitting)."""
+        if self.quitting:  # Qt closes the windows as part of quitting
+            return True
         if self.settings["tray"] and self.tray:
             self.save_geometry()
             self.win.hide()
@@ -2405,6 +2700,7 @@ class App:
         self.stop_tray()
         self.server.close()
         shutil.rmtree(self.temp_dir, ignore_errors=True)
+        self.quitting = True
         self.qapp.quit()
         return True
 
@@ -2412,15 +2708,16 @@ class App:
 def main():
     args = sys.argv[1:]
     startup = "--startup" in args
-    paths = [os.path.abspath(a) for a in args if not a.startswith("--")]
+    paths = [os.path.abspath(a) for a in args if not a.startswith(("--", "-psn_"))]  # -psn_: old macOS adds it
     os.makedirs(APP_DIR, exist_ok=True)
     if another_instance_running():
         # Let the open copy bring its window to the front, then hand it our files.
         # It may still be starting, so retry briefly.
-        try:
-            ctypes.windll.user32.AllowSetForegroundWindow(-1)  # ASFW_ANY
-        except Exception:
-            pass
+        if WINDOWS:
+            try:
+                ctypes.windll.user32.AllowSetForegroundWindow(-1)  # ASFW_ANY
+            except Exception:
+                pass
         deadline = time.time() + 3
         while time.time() < deadline:
             if forward_to_running_instance(paths):
