@@ -1106,16 +1106,9 @@ class App:
         page = self.settings_view = QWidget()
         outer = QVBoxLayout(page)
         outer.setContentsMargins(14, 12, 14, 12)
-        top = QHBoxLayout()
-        back = QPushButton("Back")
-        back.clicked.connect(self.show_main)
-        top.addWidget(back)
-        top.addSpacing(12)
         title = QLabel("Settings")
         title.setFont(self.title_font)
-        top.addWidget(title)
-        top.addStretch(1)
-        outer.addLayout(top)
+        outer.addWidget(title)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -1128,6 +1121,15 @@ class App:
         f.setSpacing(2)
         scroll.setWidget(body)
         outer.addWidget(scroll, 1)
+
+        # Back sits bottom left, where the Settings button is on the main view.
+        bottom = QHBoxLayout()
+        back = QPushButton("Back")
+        back.clicked.connect(self.show_main)
+        bottom.addWidget(back)
+        bottom.addStretch(1)
+        outer.addSpacing(8)
+        outer.addLayout(bottom)
 
         def section(text):
             f.addSpacing(12)
