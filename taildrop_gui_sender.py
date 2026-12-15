@@ -49,6 +49,7 @@ DEFAULT_SETTINGS = {
     "start_with_windows": False,
     "tray": False,
     "send_to_menu": False,
+    "move_dropped": False,  # after a dropped file or folder is sent everywhere, move the original to the Recycle Bin
     "selected_devices": [],
     "geometry": "",
 }
@@ -307,6 +308,22 @@ def set_send_to_menu(enabled):
         raise OSError("The shortcut could not be created.")
 
 
+class _SHFILEOPSTRUCTW(ctypes.Structure):
+    _fields_ = [("hwnd", ctypes.c_void_p), ("wFunc", ctypes.c_uint), ("pFrom", ctypes.c_wchar_p),
+                ("pTo", ctypes.c_wchar_p), ("fFlags", ctypes.c_ushort), ("fAnyOperationsAborted", ctypes.c_int),
+                ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", ctypes.c_wchar_p)]
+
+
+def move_to_recycle_bin(path):
+    """Move a file or folder to the Recycle Bin (it can be restored from there). True if it is gone."""
+    FO_DELETE = 3
+    flags = 0x0040 | 0x0010 | 0x0004 | 0x0400  # ALLOWUNDO | NOCONFIRMATION | SILENT | NOERRORUI
+    names = ctypes.create_unicode_buffer(os.path.abspath(path) + "\0")  # list must end with two nulls
+    op = _SHFILEOPSTRUCTW(None, FO_DELETE, ctypes.cast(names, ctypes.c_wchar_p), None, flags, 0, None, None)
+    ok = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) == 0 and not op.fAnyOperationsAborted
+    return ok and not os.path.exists(path)
+
+
 def make_icon():
     """Placeholder icon (window and tray): plain dark square with an up arrow."""
     icon = QIcon()
@@ -431,6 +448,7 @@ class Item:
         self.size = size
         self.temp = temp  # file lives in our temp folder and is deleted with the row
         self.source = os.path.normcase(os.path.abspath(source)) if source else None
+        self.origin = None  # original file/folder of a dropped item, recycled after a full send if the setting is on
         self.is_image = os.path.splitext(name)[1].lower() in IMAGE_EXTS
         self.state = "ready"  # ready, zipping, broken, queued, sending, done, failed
         self.status = "Ready"
@@ -964,6 +982,9 @@ class App:
         f.addSpacing(2)
         check("Clear the list after sending", self.settings["clear_after_send"],
               lambda on: self.set_setting("clear_after_send", on))
+        # PLACEHOLDER label: the owner writes the real text for this setting.
+        self.cb_move = check("[LABEL NEEDED: move dropped files to the Recycle Bin after sending]",
+                             self.settings["move_dropped"], lambda on: self.set_setting("move_dropped", on))
 
         section("Folders")
         check("Zip folders automatically so they can be sent", self.settings["zip_folders"],
@@ -1140,7 +1161,7 @@ class App:
     def known_sources(self):
         return {it.source for it in self.items if it.source}
 
-    def add_paths(self, paths):
+    def add_paths(self, paths, dropped=False):
         added = dupes = 0
         known = self.known_sources()
         for p in paths:
@@ -1153,13 +1174,16 @@ class App:
                 if not self.settings["zip_folders"]:
                     self.set_notice('Folders can\'t be sent as they are. Turn on "Zip folders" in Settings to send them.', "red")
                     continue
-                self.add_folder(p)
+                self.add_folder(p, dropped)
             elif os.path.isfile(p):
                 try:
                     size = os.path.getsize(p)
                 except OSError:
                     size = None
-                self.add_item(Item(p, os.path.basename(p), size, source=p))
+                item = Item(p, os.path.basename(p), size, source=p)
+                if dropped:
+                    item.origin = p
+                self.add_item(item)
             else:
                 continue
             known.add(key)
@@ -1168,9 +1192,11 @@ class App:
             self.set_notice("That is already in the list.")
         return added
 
-    def add_folder(self, folder):
+    def add_folder(self, folder, dropped=False):
         base = os.path.basename(folder.rstrip("\\/")) or (folder[0] + " drive" if folder[:1].isalpha() else "Folder")
         item = Item(None, base + ".zip", None, temp=True, source=folder)
+        if dropped and os.path.basename(folder.rstrip("\\/")):  # never a whole drive
+            item.origin = folder
         item.state = "zipping"
         self.add_item(item)
         self.set_status(item, "Zipping", "muted", animate=True)
@@ -1329,7 +1355,7 @@ class App:
         self.set_notice("")
         files = [u.toLocalFile() for u in md.urls() if u.isLocalFile()] if md.hasUrls() else []
         if files:
-            self.add_paths(files)
+            self.add_paths(files, dropped=True)
         elif md.hasText() and md.text().strip():
             try:
                 self.add_text(md.text())
@@ -1430,13 +1456,8 @@ class App:
     # ------------------------------------------------------------------ sending
 
     def sendable_items(self):
-        pending = [it for it in self.items if it.state in ("ready", "failed")]
-        if pending:
-            return pending
-        # Everything has been sent already (clear after sending is off): send it all again.
-        if self.items and all(it.state == "done" for it in self.items):
-            return list(self.items)
-        return []
+        # Items already sent (Done) are never sent again; Send stays greyed out until something new is added.
+        return [it for it in self.items if it.state in ("ready", "failed")]
 
     def update_send_button(self):
         if not hasattr(self, "btn_send"):
@@ -1468,13 +1489,14 @@ class App:
             self.set_status(it, "Waiting", "muted")
         self.set_notice("")
         self.update_send_button()
-        jobs = [(it.id, it.path) for it in batch]
+        recycle = self.settings["move_dropped"]
+        jobs = [(it.id, it.path, it.origin if recycle else None) for it in batch]
         threading.Thread(target=self.send_worker, args=(jobs, devices), daemon=True).start()
 
     def send_worker(self, jobs, devices):
         fresh, _ = load_devices(self.tailscale)
         online = {d["name"]: d["online"] for d in (fresh or [])}
-        for item_id, path in jobs:
+        for item_id, path, origin in jobs:
             results = {}
             for dev in devices:
                 if fresh is not None and not online.get(dev, False):
@@ -1488,6 +1510,10 @@ class App:
                     results[dev] = ("other", "Tailscale could not be started")
                 if results[dev] and results[dev][1] == "not online":
                     online[dev] = False  # skip it for the rest of this batch
+            if origin and not any(results.values()):
+                # Sent to every ticked device: the dropped original goes to the Recycle Bin.
+                # If any device failed it stays, so nothing is lost.
+                move_to_recycle_bin(origin)
             self.bridge.result.emit(item_id, devices, results)
         self.bridge.send_done.emit(len(jobs), len(devices))
 
