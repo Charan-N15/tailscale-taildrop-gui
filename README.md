@@ -29,8 +29,10 @@ Download the latest zip from [Releases](../../releases) and unzip it to run `Tai
 Once finished, the **To** column will indicate whether the transfer to each device succeeded or failed (only if `Clear the list after sending` is disabled in settings)
 If something fails, press the **Retry** button that will pop up to resend only the failed files to only the failed devices. 
 
-View the files you have sent using the **Sent** button.
-You can also view the files you have received ONLY while the app is running with the **Received** button.
+
+Press the **History** button to view your history
+- View the files you have sent using the **Sent** button.
+- You can also view the files you have received ONLY while the app is running with the **Received** button.
 
 ## Settings
 
