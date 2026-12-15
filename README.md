@@ -31,12 +31,12 @@ You can also view the files you have received ONLY while the app is running with
 
 ## Settings
 
-**This is not all of the settings but some that might require a little explanation.
-**
-`Clear the list after sending` - This will clear up files that have completed being sent to all devices successfully. If it fails to at least one device, the file will not be cleared and you will have a chance to retry sending.
-`Zip folders automatically` - This allows folders to be sent over Taildrop
-`Save received files to` - By default, Taildrop saves files you receive to your Download folder. This allows you to change that, but it only works while the app is running. This is because the app moves each received file after Tailscale drops it into downloads.
-`Add to the explorer Send To menu` - This adds the app to the context menu when you right click on a file in File Explorer, so you can open the app once you hover over `Send to`
+**This is not all of the settings but some that might require a little explanation.**
+
+- `Clear the list after sending` - This will clear up files that have completed being sent to all devices successfully. If it fails to at least one device, the file will not be cleared and you will have a chance to retry sending.
+- `Zip folders automatically` - This allows folders to be sent over Taildrop
+- `Save received files to` - By default, Taildrop saves files you receive to your Download folder. This allows you to change that, but it only works while the app is running. This is because the app moves each received file after Tailscale drops it into downloads.
+- `Add to the explorer Send To menu` - This adds the app to the context menu when you right click on a file in File Explorer, so you can open the app once you hover over `Send to`
 
 
 ## Build from source
